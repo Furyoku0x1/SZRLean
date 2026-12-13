@@ -16,8 +16,10 @@ What the program covers:
   and routes of up to 8 steps that net transfers per mint through shared custody.
 - Holder fees, the protocol cut, timed donations, the 70% outflow floor and the u64 share cap.
 - Depth-one nested pools: a pool can hold another pool's share, and inner fees pass through.
-- Pool hooks (before/after callbacks, including hooks that trade again), venues and adapters,
-  and the venue flash guard.
+- Pool hooks (before/after callbacks, including hooks that trade again), venues and adapters.
+  Share tokens trade on LeanAMM V2: the hook needs only this program's own accounts (pool, two
+  holder records, inner pools), and a LeanAMM vault registers as a venue. The EVM flash guard is
+  dropped; the resulting rebate is bounded (see `docs/solana-port.md`).
 - Shares are Token-2022 mints whose transfer hook is this same program.
 - All 14 EVM events, emitted with `sol_log_data`.
 
@@ -27,16 +29,19 @@ Largest measured costs (limits are 1.4M CU and 64 locked accounts):
 
 | Operation | CU | Accounts |
 | --- | ---: | ---: |
-| start, max nested pool | 961k | 59 |
-| start, 8 tokens | 914k | 43 |
-| route, 8 steps | 650k | 57 |
-| swap | 65k | 15 |
+| start, max nested pool | 951k | 52 |
+| start, 8 tokens | 913k | 44 |
+| route, 8 steps | 552k | 57 |
+| swap | 56k | 15 |
 
 Transactions wider than ~5 tokens or ~3 route steps must be sent as v0 transactions with an
 address lookup table.
 
-Still open: a proof that the Lean program refines the EVM model, a devnet deployment (including a
-Token-2022 transfer-hook token used alongside target venues), and an audit.
+A test runs the mainnet LeanAMM V2 program against these shares: pool creation, buys, sells and
+withdrawal all pass through the hook, and LPs stake their position NFT to collect the vault's
+index fees by liquidity (`client/tests/leanamm.rs`).
+
+Still open: a proof that the Lean program refines the EVM model, a devnet deployment, and an audit.
 
 ## Layout
 
@@ -79,8 +84,8 @@ SEED=7 STEPS=2000 cargo test --release --test fuzz random   # one long randomize
 cd .. && ./scripts/diff-math.sh 1 2 3        # pricing vs the EVM (needs ~/SZR and forge)
 ```
 
-The suite covers the lifecycle, nested pools, routes, hooks, venues, limits and the EVM
-differential. It also includes two edge-case tests:
+The suite covers the lifecycle, nested pools, routes, hooks, venues, LeanAMM V2, limits and the
+EVM differential. It also includes two edge-case tests:
 
 - **Randomized sequences** (`fuzz::random_sequences_keep_invariants`).
   - Runs long random mixes of every user operation over pools that share custody. The pools include

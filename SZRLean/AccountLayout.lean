@@ -90,6 +90,7 @@ namespace Holder
 def versionOffset : Nat := 0
 def feeCountOffset : Nat := 1
 def bumpOffset : Nat := 2
+def venueOffset : Nat := 3 -- 1: a venue (its moves carry no fees)
 def poolKeyOffset : Nat := 8
 def tokenAccountKeyOffset : Nat := 40
 def feesOffset : Nat := 72
@@ -114,6 +115,7 @@ def isVenueOffset : Nat := 32
 def bumpOffset : Nat := 33
 def adapterOffset : Nat := 40
 def activationSlotOffset : Nat := 72
+def stakedOffset : Nat := 34 -- 1: fees go to LeanAMM position stakers (opcodes 25-28)
 def size : Nat := 80
 end Venue
 
@@ -127,6 +129,29 @@ def leaveEpochOffset : Nat := 80
 def outstandingSharesOffset : Nat := 88
 def size : Nat := 96
 end VenueGuard
+
+-- One per staked venue, ['stkp', venue share account]. The accumulators sit where a Pool keeps
+-- its fees per share, so `settleHolder` settles a Staker record against them unchanged.
+namespace StakePool
+def versionOffset : Nat := 0
+def bumpOffset : Nat := 1
+def liquidityOffset : Nat := 8 -- total staked LeanAMM liquidity
+def poolKeyOffset : Nat := 16
+def venueKeyOffset : Nat := 48
+def accOffset : Nat := 80 -- per fee slot: fees per unit of liquidity, Q128, 4 limbs
+def ammPoolOffset : Nat := 592
+def reservedOffset : Nat := 624 -- per fee slot: venue fees already given to stakers, unclaimed
+def size : Nat := 752
+end StakePool
+
+-- ['stkr', position]; the Holder layout (fees at 72) plus the position and its liquidity.
+namespace Staker
+def ownerOffset : Nat := 40
+def positionOffset : Nat := 712
+def liquidityOffset : Nat := 744
+def nftMintOffset : Nat := 752
+def size : Nat := 784
+end Staker
 
 namespace Adapter
 def keyOffset : Nat := 0

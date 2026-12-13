@@ -25,8 +25,6 @@ def errArithmetic : UInt64 := Err.arithmeticOverflow
 def executeDiscriminator : UInt64 := 0x1a66fb4bc5652569 -- sha256("spl-transfer-hook-interface:execute")[..8], LE
 def tagPool : UInt32 := 0x6c6f6f70
 def tagHolder : UInt32 := 0x646c6f68
-def tagVenueGuard : UInt32 := 0x64726776
-def opBeginGuard : UInt8 := 19
 def token2022Key0 : UInt64 := 0xde8f75eee1f6dd06
 def token2022Key1 : UInt64 := 0xdacd6ce4bc5d4218
 def token2022Key2 : UInt64 := 0x270db9834dfc1ab6
@@ -166,25 +164,6 @@ private def checkCanonicalProgramAddress
     (programId : Ptr) : SolanaM Unit :=
   checkProgramAddress account tag keySeed bump programId
 
-private def checkTwoKeyProgramAddress
-    (account : AccountView) (tag : UInt32) (firstKey secondKey : Ptr) (bump : UInt8)
-    (programId : Ptr) : SolanaM Unit := do
-  let tagBytes ← stackAlloc 4
-  let seeds ← stackAlloc 48
-  let address ← stackAlloc 32
-  let canonicalBump ← stackAlloc 8
-  storeU32 tagBytes 0 tag
-  storeU64 seeds 0 tagBytes
-  storeU64 seeds 8 4
-  storeU64 seeds 16 firstKey
-  storeU64 seeds 24 32
-  storeU64 seeds 32 secondKey
-  storeU64 seeds 40 32
-  let status ← LeanSVM.tryFindProgramAddress seeds 3 programId address canonicalBump
-  SolanaM.require (status == 0) Err.invalidSeeds
-  SolanaM.require ((← loadU8 canonicalBump 0) == bump) Err.invalidSeeds
-  SolanaM.require (← pubkeyEq (AccountView.keyPtr account) address) Err.invalidSeeds
-
 -- Writes into a caller buffer: a stackAlloc'd result would dangle once this returns.
 private def globalAuthorityKey (programId digest : Ptr) : SolanaM Unit := do
   let bytes ← stackAlloc 90
@@ -218,87 +197,9 @@ private def globalAuthorityKey (programId digest : Ptr) : SolanaM Unit := do
   storeU64 slices 8 90
   SolanaM.require ((← sha256 slices 1 digest) == 0) Err.invalidSeeds
 
-private def prepareVenueGuard
-    (guard pool venue : AccountView) (nonce : UInt64) (programId : Ptr) : SolanaM Unit := do
-  SolanaM.require (← AccountView.isWritable guard) errInvalid
-  SolanaM.require (← pubkeyEq (AccountView.ownerPtr guard) programId) Err.illegalOwner
-  SolanaM.require ((← AccountView.dataLen guard) ==
-    SZRLean.AccountLayout.VenueGuard.size.toUInt64) errInvalid
-  SolanaM.require ((← AccountView.readDataU8 guard
-    SZRLean.AccountLayout.VenueGuard.versionOffset.toUInt64) == SZRLean.AccountLayout.version)
-    errInvalid
-  SolanaM.require (← pubkeyEq (AccountView.dataPtr guard +
-    SZRLean.AccountLayout.VenueGuard.poolKeyOffset.toUInt64) (AccountView.keyPtr pool)) errInvalid
-  SolanaM.require (← pubkeyEq (AccountView.dataPtr guard +
-    SZRLean.AccountLayout.VenueGuard.venueKeyOffset.toUInt64) (AccountView.keyPtr venue)) errInvalid
-  let bump ← AccountView.readDataU8 guard SZRLean.AccountLayout.VenueGuard.bumpOffset.toUInt64
-  checkTwoKeyProgramAddress guard tagVenueGuard (AccountView.keyPtr pool)
-    (AccountView.keyPtr venue) bump programId
-  if (← AccountView.readDataU64 guard
-      SZRLean.AccountLayout.VenueGuard.sessionNonceOffset.toUInt64) != nonce then
-    AccountView.writeDataU64 guard
-      SZRLean.AccountLayout.VenueGuard.sessionNonceOffset.toUInt64 nonce
-    AccountView.writeDataU64 guard
-      SZRLean.AccountLayout.VenueGuard.leaveEpochOffset.toUInt64 0
-    AccountView.writeDataU64 guard
-      SZRLean.AccountLayout.VenueGuard.outstandingSharesOffset.toUInt64 0
-
-private def enterVenueGuard
-    (guard : AccountView) (feeEpoch amount : UInt64) : SolanaM Unit := do
-  let leaveEpoch ← AccountView.readDataU64 guard
-    SZRLean.AccountLayout.VenueGuard.leaveEpochOffset.toUInt64
-  let outstanding ← AccountView.readDataU64 guard
-    SZRLean.AccountLayout.VenueGuard.outstandingSharesOffset.toUInt64
-  if leaveEpoch != 0 then
-    SolanaM.require (feeEpoch < leaveEpoch) errInvalid
-    let remaining := if amount < outstanding then outstanding - amount else 0
-    AccountView.writeDataU64 guard
-      SZRLean.AccountLayout.VenueGuard.outstandingSharesOffset.toUInt64 remaining
-    if remaining == 0 then
-      AccountView.writeDataU64 guard SZRLean.AccountLayout.VenueGuard.leaveEpochOffset.toUInt64 0
-
-private def leaveVenueGuard
-    (guard : AccountView) (feeEpoch amount : UInt64) : SolanaM Unit := do
-  let leaveEpoch ← AccountView.readDataU64 guard
-    SZRLean.AccountLayout.VenueGuard.leaveEpochOffset.toUInt64
-  let outstanding ← AccountView.readDataU64 guard
-    SZRLean.AccountLayout.VenueGuard.outstandingSharesOffset.toUInt64
-  if leaveEpoch == 0 then
-    AccountView.writeDataU64 guard SZRLean.AccountLayout.VenueGuard.leaveEpochOffset.toUInt64
-      (← checkedAdd64 feeEpoch 1)
-  AccountView.writeDataU64 guard
-    SZRLean.AccountLayout.VenueGuard.outstandingSharesOffset.toUInt64
-    (← checkedAdd64 outstanding amount)
-
-private def checkVenueAddress
-    (account : AccountView) (ownerKey programId : Ptr) (bump : UInt8) : SolanaM Unit := do
-  checkProgramAddress account 0x756e6576 ownerKey bump programId
-
 private def keyIsZero (key : Ptr) : SolanaM Bool := do
   return (← rawLoadU64 key) == 0 && (← rawLoadU64 (key + 8)) == 0 &&
     (← rawLoadU64 (key + 16)) == 0 && (← rawLoadU64 (key + 24)) == 0
-
-private def isRegisteredVenue
-    (venue : AccountView) (ownerKey programId : Ptr) : SolanaM Bool := do
-  let length ← AccountView.dataLen venue
-  if length == 0 then
-    SolanaM.require (← keyIsZero (AccountView.ownerPtr venue)) Err.illegalOwner
-    -- An empty record means "not a venue" only at the owner's own venue address; otherwise a
-    -- caller could hide a registered venue behind any empty account.
-    let _ ← checkFoundProgramAddress venue 0x756e6576 ownerKey programId
-    return false
-  SolanaM.require (← pubkeyEq (AccountView.ownerPtr venue) programId) Err.illegalOwner
-  SolanaM.require (length == SZRLean.AccountLayout.Venue.size.toUInt64) errInvalid
-  SolanaM.require (← pubkeyEq (AccountView.dataPtr venue +
-    SZRLean.AccountLayout.Venue.ownerKeyOffset.toUInt64) ownerKey) errInvalid
-  let bump ← AccountView.readDataU8 venue
-    SZRLean.AccountLayout.Venue.bumpOffset.toUInt64
-  checkVenueAddress venue ownerKey programId bump
-  if (← AccountView.readDataU8 venue
-      SZRLean.AccountLayout.Venue.isVenueOffset.toUInt64) != 1 then return false
-  let activationSlot ← AccountView.readDataU64 venue
-    SZRLean.AccountLayout.Venue.activationSlotOffset.toUInt64
-  return (← SZRLean.FeeAccounting.slot) >= activationSlot
 
 private def validationEntryOffset (index : UInt64) : UInt64 := 16 + index * 35
 
@@ -329,7 +230,7 @@ private def checkInnerPoolMetaEntries
   let poolKey := AccountView.dataPtr pool +
     (SZRLean.AccountLayout.Pool.innerPoolKeyOffset tokenIndex.toNat).toUInt64
   let nextInnerIndex ← if ← keyIsZero poolKey then pure innerIndex else do
-    let metaIndex := 5 + innerIndex
+    let metaIndex := 3 + innerIndex
     let configOffset ← checkValidationMeta validation metaIndex 0 1
     SolanaM.require (← pubkeyEq (AccountView.dataPtr validation + configOffset) poolKey)
       errInvalid
@@ -347,8 +248,11 @@ decreasing_by
   · omega
   · exact UInt64.le_iff_toNat_le.mpr (by rw [h1]; omega)
 
+/-- The list: pool, source holder `["hold", source]`, destination holder `["hold", destination]`,
+    then one literal per inner pool. Only seeds on this program's own addresses and the
+    transfer's own accounts, so venues such as LeanAMM V2 can resolve it. -/
 private def checkValidationList
-    (validation pool global instructions : AccountView) (programId : Ptr) : SolanaM Unit := do
+    (validation pool : AccountView) (programId : Ptr) : SolanaM Unit := do
   SolanaM.require (← pubkeyEq (AccountView.ownerPtr validation) programId) Err.illegalOwner
   let tokenCount ← AccountView.readDataU8 pool
     SZRLean.AccountLayout.Pool.tokenCountOffset.toUInt64
@@ -356,11 +260,11 @@ private def checkValidationList
   let innerCount ← AccountView.readDataU8 pool
     SZRLean.AccountLayout.Pool.innerPoolCountOffset.toUInt64
   SolanaM.require (innerCount.toUInt64 <= tokenCount.toUInt64) errInvalid
-  SolanaM.require ((← AccountView.dataLen validation) == 331 + innerCount.toUInt64 * 35) errInvalid
+  SolanaM.require ((← AccountView.dataLen validation) == 121 + innerCount.toUInt64 * 35) errInvalid
   SolanaM.require (!(← AccountView.isWritable validation)) errInvalid
   SolanaM.require ((← AccountView.readDataU64 validation 0) == executeDiscriminator &&
-    (← AccountView.readDataU32 validation 8) == 319 + innerCount.toUInt32 * 35 &&
-    (← AccountView.readDataU32 validation 12) == 9 + innerCount.toUInt32) errInvalid
+    (← AccountView.readDataU32 validation 8) == 109 + innerCount.toUInt32 * 35 &&
+    (← AccountView.readDataU32 validation 12) == 3 + innerCount.toUInt32) errInvalid
 
   let poolConfig ← checkValidationMeta validation 0 0 1
   SolanaM.require (← pubkeyEq (AccountView.dataPtr validation + poolConfig)
@@ -375,42 +279,8 @@ private def checkValidationList
   checkSeedMetaTail validation toHolderConfig 0x0203646c6f680401 0
   let toHolderIndex ← AccountView.readDataU8 validation (toHolderConfig + 7)
   SolanaM.require (toHolderIndex == 2) errInvalid
-
-  let sourceVenueConfig ← checkValidationMeta validation 3 1 0
-  -- Seeds: literal "venu", then AccountData {account 0, offset 32, length 32} (the owner).
-  checkSeedMetaTail validation sourceVenueConfig 0x0004756e65760401 0x0000000000002020
-  let sourceVenueIndex ← AccountView.readDataU8 validation (sourceVenueConfig + 7)
-  SolanaM.require (sourceVenueIndex == 0) errInvalid
-
-  let destinationVenueConfig ← checkValidationMeta validation 4 1 0
-  checkSeedMetaTail validation destinationVenueConfig 0x0204756e65760401
-    0x0000000000002020
-  let destinationVenueIndex ← AccountView.readDataU8 validation (destinationVenueConfig + 7)
-  SolanaM.require (destinationVenueIndex == 2) errInvalid
   checkInnerPoolMetaEntries validation pool 0 tokenCount.toUInt64 0 innerCount.toUInt64
     tokenCount.toUInt64
-  let sourceGuardConfig ← checkValidationMeta validation (5 + innerCount.toUInt64) 1 1
-  checkSeedMetaTail validation sourceGuardConfig 0x0503647267760401 0x0000000000000803
-  let destinationGuardConfig ← checkValidationMeta validation (6 + innerCount.toUInt64) 1 1
-  checkSeedMetaTail validation destinationGuardConfig 0x0503647267760401 0x0000000000000903
-  let globalMetaConfig ← checkValidationMeta validation (7 + innerCount.toUInt64) 0 0
-  let globalKey ← stackAlloc 32
-  globalAuthorityKey programId globalKey
-  SolanaM.require (← pubkeyEq (AccountView.dataPtr validation + globalMetaConfig) globalKey)
-    errInvalid
-  let instructionsMetaConfig ← checkValidationMeta validation (8 + innerCount.toUInt64) 0 0
-  let instructionsKey ← stackAlloc 32
-  storeU64 instructionsKey 0 0x66d17b1817d5a706
-  storeU64 instructionsKey 8 0xc0c2fd5504d4da35
-  storeU64 instructionsKey 16 0xa57556218fc624c1
-  storeU64 instructionsKey 24 0x000000085fcbbadb
-  SolanaM.require (← pubkeyEq (AccountView.dataPtr validation + instructionsMetaConfig)
-    instructionsKey) errInvalid
-  SolanaM.require (← pubkeyEq (AccountView.keyPtr global) globalKey) errInvalid
-  SolanaM.require (← pubkeyEq (AccountView.ownerPtr global) programId) Err.illegalOwner
-  SolanaM.require ((← AccountView.dataLen global) == SZRLean.AccountLayout.Global.size.toUInt64)
-    errInvalid
-  SolanaM.require (← SZRLean.InstructionSysvar.isInstructionsSysvarAccount instructions) errInvalid
 
 @[noinline] def settleHolder
     (pool holder : AccountView) (index : UInt64) (shares : UInt64) :
@@ -630,10 +500,9 @@ decreasing_by
     · exact UInt64.le_iff_toNat_le.mpr (by rw [h1]; omega)
 
 private def processTransfer
-    (source mint destination validation pool fromHolder toHolder sourceVenue destinationVenue
-      sourceGuard destinationGuard global instructions : AccountView) (innerAt : UInt64)
+    (source mint destination validation pool fromHolder toHolder : AccountView) (innerAt : UInt64)
     (amount : UInt64) (programId : Ptr) (requireTransferring : Bool) : SolanaM Unit := do
-  checkValidationList validation pool global instructions programId
+  checkValidationList validation pool programId
   let writableFrom ← AccountView.isWritable fromHolder
   let writableTo ← AccountView.isWritable toHolder
   SolanaM.require (writableFrom && writableTo) errInvalid
@@ -718,31 +587,15 @@ private def processTransfer
   syncHookInnerPoolsLoop pool innerAt 0 tokenCount.toUInt64 tokenCount.toUInt64 now supply
     programId
 
-  SolanaM.require (!(← AccountView.isWritable sourceVenue) &&
-    !(← AccountView.isWritable destinationVenue)) errInvalid
-  let sourceIsVenue ← isRegisteredVenue sourceVenue sourceOwner programId
-  let destinationIsVenue ← isRegisteredVenue destinationVenue destinationOwner programId
+  -- A venue is a token account flagged in its own holder record (LeanAMM vaults, say): its
+  -- moves carry no fees, and the fees it earns are claimed through its Venue record.
+  let venueOffset := SZRLean.AccountLayout.Holder.venueOffset.toUInt64
+  let sourceIsVenue := (← AccountView.readDataU8 fromHolder venueOffset) == 1
+  let destinationIsVenue := (← AccountView.readDataU8 toHolder venueOffset) == 1
   let sourceIsGlobal ← pubkeyEq sourceOwner globalAuthority
   -- EVM share tokens reject ordinary transfers into the singleton. Internal pool moves use
   -- processInternal after temporary hook suppression and are accounted by the calling handler.
   let custodial := sourceIsVenue || destinationIsVenue || sourceIsGlobal || destinationIsGlobal
-
-  if sourceIsVenue || destinationIsVenue then
-    let nonce ← AccountView.readDataU64 global
-      SZRLean.AccountLayout.Global.guardNonceOffset.toUInt64
-    SolanaM.require (nonce > 0) errInvalid
-    SolanaM.require ((← AccountView.readDataU64 pool
-      SZRLean.AccountLayout.Pool.guardNonceOffset.toUInt64) == nonce) errInvalid
-    SolanaM.require (← SZRLean.InstructionSysvar.firstInstructionMatches instructions programId
-      opBeginGuard nonce) errInvalid
-    let feeEpoch ← AccountView.readDataU64 pool
-      SZRLean.AccountLayout.Pool.feeEpochOffset.toUInt64
-    if destinationIsVenue then
-      prepareVenueGuard destinationGuard pool destinationVenue nonce programId
-      enterVenueGuard destinationGuard feeEpoch amount
-    if sourceIsVenue then
-      prepareVenueGuard sourceGuard pool sourceVenue nonce programId
-      leaveVenueGuard sourceGuard feeEpoch amount
 
   let sourceAfter ← AccountView.readDataU64 source 64
   let destinationAfter ← AccountView.readDataU64 destination 64
@@ -753,8 +606,8 @@ private def processTransfer
     (!sourceIsGlobal) (!destinationIsGlobal)
 
 /-- Accounts (resolved by `SZRLean.Accounts`): source, mint, destination, authority, validation,
-    then the ExtraAccountMetaList entries: pool, source/destination holder, source/destination
-    venue, one inner Pool per nested token, source/destination guard, Global, Instructions. -/
+    then the ExtraAccountMetaList entries: pool, source/destination holder, one inner Pool per
+    nested token. -/
 def process (ixPtr ixLen : UInt64) (programId : Ptr) : SolanaM Unit := do
   let source ← acct 0
   let mint ← acct 1
@@ -763,39 +616,30 @@ def process (ixPtr ixLen : UInt64) (programId : Ptr) : SolanaM Unit := do
   let pool ← acct 5
   let fromHolder ← acct 6
   let toHolder ← acct 7
-  let sourceVenue ← acct 8
-  let destinationVenue ← acct 9
-  let innerCount := (← AccountView.readDataU8 pool
-    SZRLean.AccountLayout.Pool.innerPoolCountOffset.toUInt64).toUInt64
-  let sourceGuard ← acct (10 + innerCount)
-  let destinationGuard ← acct (11 + innerCount)
-  let global ← acct (12 + innerCount)
-  let instructions ← acct (13 + innerCount)
   SolanaM.require (ixLen == 16) Err.invalidInstructionData
   SolanaM.require ((← loadU64 ixPtr 0) == executeDiscriminator) Err.invalidInstructionData
   let amount ← loadU64 ixPtr 8
-  processTransfer source mint destination validation pool fromHolder toHolder sourceVenue
-    destinationVenue sourceGuard destinationGuard global instructions 10 amount programId true
+  processTransfer source mint destination validation pool fromHolder toHolder 8 amount programId
+    true
 
 /-- Hook accounting for a program-made share move. Only depth-one inner pools' shares move
     through the singleton, and those pools have no inner pools, so no inner Pool is read. -/
 def processInternal
-    (source mint destination validation pool fromHolder toHolder sourceVenue destinationVenue
-      sourceGuard destinationGuard global instructions : AccountView)
+    (source mint destination validation pool fromHolder toHolder : AccountView)
     (amount : UInt64) (programId : Ptr) : SolanaM Unit := do
   SolanaM.require ((← AccountView.readDataU8 pool
     SZRLean.AccountLayout.Pool.innerPoolCountOffset.toUInt64) == 0) errInvalid
-  processTransfer source mint destination validation pool fromHolder toHolder sourceVenue
-    destinationVenue sourceGuard destinationGuard global instructions 0 amount programId false
+  processTransfer source mint destination validation pool fromHolder toHolder 0 amount programId
+    false
 
 /-- Requires `SZRLean.Accounts.build` to have run. -/
 def entrypoint (ixPtr ixLen : UInt64) (programId : Ptr) : SolanaM Unit := do
   let n ← SZRLean.Accounts.count
-  SolanaM.require (n >= 14) Err.notEnoughAccountKeys
+  SolanaM.require (n >= 8) Err.notEnoughAccountKeys
   let pool ← acct 5
   let innerCount ← AccountView.readDataU8 pool
     SZRLean.AccountLayout.Pool.innerPoolCountOffset.toUInt64
-  SolanaM.require (n == 14 + innerCount.toUInt64) Err.notEnoughAccountKeys
+  SolanaM.require (n == 8 + innerCount.toUInt64) Err.notEnoughAccountKeys
   process ixPtr ixLen programId
 
 end SZRLean.TransferHook

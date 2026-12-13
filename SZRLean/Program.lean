@@ -34,9 +34,10 @@ def tagHolder : UInt32 := 0x646c6f68 -- "hold" little-endian
 def tagDeferred : UInt32 := 0x72666564 -- "defr" little-endian
 def tagAsset : UInt32 := 0x74657361 -- "aset" little-endian
 def tagVenue : UInt32 := 0x756e6576 -- "venu" little-endian
-def tagVenueGuard : UInt32 := 0x64726776 -- "vgrd" little-endian
 def tagAdapter : UInt32 := 0x74706461 -- "adpt" little-endian
 def tagHook : UInt32 := 0x6b6f6f68 -- "hook" little-endian
+def tagStakePool : UInt32 := 0x706b7473 -- "stkp" little-endian
+def tagStaker : UInt32 := 0x726b7473 -- "stkr" little-endian
 def opInitialize : UInt8 := 0
 def opCreatePool : UInt8 := 1
 def opStartPool : UInt8 := 2
@@ -56,12 +57,14 @@ def opSetVenueAdapter : UInt8 := 15
 def opClaimVenueFees : UInt8 := 16
 def opVenueFeesToProtocol : UInt8 := 17
 def opSetHookApproved : UInt8 := 18
-def opBeginGuard : UInt8 := 19
-def opInitializeVenueGuard : UInt8 := 20
 def opQuoteSwap : UInt8 := 21
 def opNominateManager : UInt8 := 22
 def opCancelManagerNomination : UInt8 := 23
 def opAcceptManager : UInt8 := 24
+def opInitStaking : UInt8 := 25
+def opStake : UInt8 := 26
+def opUnstake : UInt8 := 27
+def opClaimStaked : UInt8 := 28
 def quoteLogTag : UInt64 := 0x535A5251 -- "SZRQ"
 def eventMagic : UInt32 := 0x45525A53 -- "SZRE" little-endian
 def eventVersion : UInt32 := 1
@@ -327,85 +330,6 @@ private def checkCanonicalProgramAddress
     (programId : Ptr) : SolanaM Unit :=
   checkProgramAddress account tag keySeed bump programId
 
-private def checkTwoKeyProgramAddress
-    (account : AccountView) (tag : UInt32) (firstKey secondKey : Ptr) (bump : UInt8)
-    (programId : Ptr) : SolanaM Unit := do
-  let tagBytes ← stackAlloc 4
-  let seeds ← stackAlloc 48
-  let address ← stackAlloc 32
-  let canonicalBump ← stackAlloc 8
-  storeU32 tagBytes 0 tag
-  storeU64 seeds 0 tagBytes
-  storeU64 seeds 8 4
-  storeU64 seeds 16 firstKey
-  storeU64 seeds 24 32
-  storeU64 seeds 32 secondKey
-  storeU64 seeds 40 32
-  let status ← LeanSVM.tryFindProgramAddress seeds 3 programId address canonicalBump
-  SolanaM.require (status == 0) Err.invalidSeeds
-  SolanaM.require ((← loadU8 canonicalBump 0) == bump) Err.invalidSeeds
-  SolanaM.require (← pubkeyEq (AccountView.keyPtr account) address) Err.invalidSeeds
-
-private def checkVenueGuardAddress
-    (guard pool venue : AccountView) (bump : UInt8) (programId : Ptr) : SolanaM Unit := do
-  checkTwoKeyProgramAddress guard tagVenueGuard (AccountView.keyPtr pool)
-    (AccountView.keyPtr venue) bump programId
-
-private def writeVenueGuardSigner
-    (seedBuf poolKey venueKey : Ptr) (bump : UInt8) : SolanaM Ptr := do
-  storeU32 seedBuf 0 tagVenueGuard
-  pubkeyCopy (seedBuf + 4) poolKey
-  pubkeyCopy (seedBuf + 36) venueKey
-  storeU8 seedBuf 68 bump
-  -- Seed descriptors must be 8-aligned for the CPI syscall; the buffer ends at seedBuf + 152.
-  let seedsArr := seedBuf + 72
-  let signer := seedsArr + 64
-  storeU64 seedsArr 0 seedBuf
-  storeU64 seedsArr 8 4
-  storeU64 seedsArr 16 poolKey
-  storeU64 seedsArr 24 32
-  storeU64 seedsArr 32 venueKey
-  storeU64 seedsArr 40 32
-  storeU64 seedsArr 48 (seedBuf + 68)
-  storeU64 seedsArr 56 1
-  storeU64 signer 0 seedsArr
-  storeU64 signer 8 4
-  return signer
-
-private def systemAllocateVenueGuardSigned
-    (systemProgram guard pool venue : AccountView) (space : UInt64) (bump : UInt8) :
-    SolanaM Unit := do
-  let buf ← stackAlloc 280
-  let metas := buf + 40
-  let infos := buf + 56
-  let data := buf + 112
-  storeU32 data 0 8
-  storeU64 data 4 space
-  CPI.writeMeta metas guard 1 1
-  CPI.writeAccountInfo infos guard
-  CPI.writeInstruction buf (AccountView.keyPtr systemProgram) metas 1 data 12
-  let signer ← writeVenueGuardSigner (buf + 128) (AccountView.keyPtr pool)
-    (AccountView.keyPtr venue) bump
-  let rc ← sysInvokeSignedC buf infos 1 signer 1
-  SolanaM.require (rc == 0) rc
-
-private def systemAssignVenueGuardSigned
-    (systemProgram guard : AccountView) (pool venue newOwner : Ptr) (bump : UInt8) :
-    SolanaM Unit := do
-  let buf ← stackAlloc 304
-  let metas := buf + 40
-  let infos := buf + 56
-  let data := buf + 112
-  storeU32 data 0 1
-  pubkeyCopy (data + 4) newOwner
-  CPI.writeMeta metas guard 1 1
-  CPI.writeAccountInfo infos guard
-  CPI.writeInstruction buf (AccountView.keyPtr systemProgram) metas 1 data 36
-  let signer ← writeVenueGuardSigner (buf + 152) pool venue bump
-  let rc ← sysInvokeSignedC buf infos 1 signer 1
-  SolanaM.require (rc == 0) rc
-
--- Writes into a caller buffer: a stackAlloc'd result would dangle once this returns.
 private def deferredSeed (owner mint : AccountView) (digest : Ptr) : SolanaM Unit := do
   let bytes ← stackAlloc 64
   let slices ← stackAlloc 16
@@ -646,8 +570,7 @@ private def transferCheckedWithExtrasSigned
 
 private def transferCheckedWithShareHook
     (tokenProgram source mint destination authority global innerPool sourceHolder destinationHolder
-      sourceVenue destinationVenue sourceGuard destinationGuard instructions validation
-      hookProgram : AccountView)
+      validation hookProgram : AccountView)
     (amount : UInt64) (decimals : UInt8) (programId : Ptr) (signersPtr : Ptr) :
     SolanaM Unit := do
   checkProgramOwned validation programId
@@ -657,38 +580,28 @@ private def transferCheckedWithShareHook
   SolanaM.require (← AccountView.isWritable sourceHolder) Err.invalidAccountData
   SolanaM.require (← AccountView.isWritable destinationHolder) Err.invalidAccountData
   SolanaM.require (!(← AccountView.isWritable validation)) Err.invalidAccountData
-  SolanaM.require (!(← AccountView.isWritable sourceVenue) &&
-    !(← AccountView.isWritable destinationVenue)) Err.invalidAccountData
   SolanaM.require (← pubkeyEq (AccountView.keyPtr hookProgram) programId)
     Err.incorrectProgramId
   SolanaM.require (← AccountView.isExecutable hookProgram) Err.incorrectProgramId
   SolanaM.require (← pubkeyEq (AccountView.dataPtr innerPool +
     SZRLean.AccountLayout.Pool.shareMintOffset.toUInt64) (AccountView.keyPtr mint))
     Err.invalidAccountData
-  let extras ← stackAlloc 88
+  let extras ← stackAlloc 40
   storeU64 extras 0 innerPool
   storeU64 extras 8 sourceHolder
   storeU64 extras 16 destinationHolder
-  storeU64 extras 24 sourceVenue
-  storeU64 extras 32 destinationVenue
-  storeU64 extras 40 sourceGuard
-  storeU64 extras 48 destinationGuard
-  storeU64 extras 56 global
-  storeU64 extras 64 instructions
-  storeU64 extras 72 hookProgram
-  storeU64 extras 80 validation
+  storeU64 extras 24 hookProgram
+  storeU64 extras 32 validation
   setShareHookEnabled tokenProgram mint global false programId
   transferCheckedWithExtras tokenProgram source mint destination authority amount decimals
-    extras 11 signersPtr
+    extras 5 signersPtr
   setShareHookEnabled tokenProgram mint global true programId
   SZRLean.TransferHook.processInternal source mint destination validation innerPool sourceHolder
-    destinationHolder sourceVenue destinationVenue sourceGuard destinationGuard global instructions
-    amount programId
+    destinationHolder amount programId
 
 private def transferFromGlobalWithShareHook
     (tokenProgram vault mint destination global innerPool sourceHolder destinationHolder
-      sourceVenue destinationVenue sourceGuard destinationGuard instructions validation
-      hookProgram : AccountView)
+      validation hookProgram : AccountView)
     (amount : UInt64) (decimals : UInt8) (programId : Ptr) : SolanaM Unit := do
   let seed ← stackAlloc 32
   CPI.zeroWords seed 0 4
@@ -699,41 +612,30 @@ private def transferFromGlobalWithShareHook
   SolanaM.require (← AccountView.isWritable sourceHolder) Err.invalidAccountData
   SolanaM.require (← AccountView.isWritable destinationHolder) Err.invalidAccountData
   SolanaM.require (!(← AccountView.isWritable validation)) Err.invalidAccountData
-  SolanaM.require (!(← AccountView.isWritable sourceVenue) &&
-    !(← AccountView.isWritable destinationVenue)) Err.invalidAccountData
   SolanaM.require (← pubkeyEq (AccountView.keyPtr hookProgram) programId)
     Err.incorrectProgramId
   SolanaM.require (← AccountView.isExecutable hookProgram) Err.incorrectProgramId
   SolanaM.require (← pubkeyEq (AccountView.dataPtr innerPool +
     SZRLean.AccountLayout.Pool.shareMintOffset.toUInt64) (AccountView.keyPtr mint))
     Err.invalidAccountData
-  let extras ← stackAlloc 88
+  let extras ← stackAlloc 40
   storeU64 extras 0 innerPool
   storeU64 extras 8 sourceHolder
   storeU64 extras 16 destinationHolder
-  storeU64 extras 24 sourceVenue
-  storeU64 extras 32 destinationVenue
-  storeU64 extras 40 sourceGuard
-  storeU64 extras 48 destinationGuard
-  storeU64 extras 56 global
-  storeU64 extras 64 instructions
-  storeU64 extras 72 hookProgram
-  storeU64 extras 80 validation
+  storeU64 extras 24 hookProgram
+  storeU64 extras 32 validation
   setShareHookEnabled tokenProgram mint global false programId
   transferCheckedWithExtrasSigned tokenProgram vault mint destination global amount decimals
-    extras 11 tagGlobal seed 255
+    extras 5 tagGlobal seed 255
   setShareHookEnabled tokenProgram mint global true programId
   SZRLean.TransferHook.processInternal vault mint destination validation innerPool sourceHolder
-    destinationHolder sourceVenue destinationVenue sourceGuard destinationGuard global instructions
-    amount programId
+    destinationHolder amount programId
 
-/-- The ten accounts from index `base`: inner Pool then its nine-account hook bundle. -/
+/-- The five accounts from index `base`: inner Pool then its four-account hook bundle. -/
 private def readShareHookBundle (base : UInt64) : SolanaM
-    (AccountView × AccountView × AccountView × AccountView × AccountView × AccountView ×
-      AccountView × AccountView × AccountView × AccountView) := do
+    (AccountView × AccountView × AccountView × AccountView × AccountView) := do
   return (← acct base, ← acct (base + 1), ← acct (base + 2), ← acct (base + 3),
-    ← acct (base + 4), ← acct (base + 5), ← acct (base + 6), ← acct (base + 7),
-    ← acct (base + 8), ← acct (base + 9))
+    ← acct (base + 4))
 
 /-- The inner Pool among the `fuel` accounts from index `base` whose share mint is `mint`. -/
 private def findInnerPoolForShare
@@ -922,72 +824,6 @@ private def initializeGlobal
     (AccountView.keyPtr payer)
   pubkeyCopy (AccountView.dataPtr global + SZRLean.AccountLayout.Global.protocolOffset.toUInt64)
     (AccountView.keyPtr protocol)
-
-private def snapshotGuardPools
-    (index poolCount nonce fuel : UInt64) (programId : Ptr) :
-    SolanaM Unit := do
-  if h : fuel = 0 then return ()
-  if index >= poolCount then return ()
-  let pool ← acct (index + 3)
-  checkProgramOwned pool programId
-  checkWritable pool
-  SolanaM.require ((← AccountView.dataLen pool) ==
-    SZRLean.AccountLayout.Pool.size.toUInt64) Err.invalidAccountData
-  SolanaM.require ((← AccountView.readDataU8 pool
-    SZRLean.AccountLayout.Pool.versionOffset.toUInt64) == SZRLean.AccountLayout.version)
-    Err.invalidAccountData
-  let poolId ← AccountView.readDataU64 pool SZRLean.AccountLayout.Pool.poolIdOffset.toUInt64
-  let poolBump ← AccountView.readDataU8 pool SZRLean.AccountLayout.Pool.poolBumpOffset.toUInt64
-  let poolSeed ← stackAlloc 32
-  CPI.zeroWords poolSeed 0 4
-  storeU64 poolSeed 0 poolId
-  checkProgramAddress pool tagPool poolSeed poolBump programId
-  let feeEpoch ← AccountView.readDataU64 pool SZRLean.AccountLayout.Pool.feeEpochOffset.toUInt64
-  AccountView.writeDataU64 pool SZRLean.AccountLayout.Pool.guardNonceOffset.toUInt64 nonce
-  AccountView.writeDataU64 pool SZRLean.AccountLayout.Pool.guardStartEpochOffset.toUInt64 feeEpoch
-  snapshotGuardPools (index + 1) poolCount nonce (fuel - 1) programId
-termination_by fuel.toNat
-decreasing_by
-  have h1 : (1 : UInt64).toNat = 1 := rfl
-  have hpos : 0 < fuel.toNat := by
-    have hne : fuel.toNat ≠ 0 := fun hz => h (UInt64.toNat_inj.mp (by rw [hz]; rfl))
-    omega
-  change (fuel - 1).toNat < fuel.toNat
-  rw [UInt64.toNat_sub_of_le, h1]
-  · omega
-  · exact UInt64.le_iff_toNat_le.mpr (by rw [h1]; omega)
-
-private def beginGuard
-    (caller : AccountView) (n : UInt64) (ixPtr : Ptr) (ixLen : UInt64)
-    (programId : Ptr) : SolanaM Unit := do
-  SolanaM.require (n >= 4) Err.notEnoughAccountKeys
-  SolanaM.require (ixLen == 9 && (← loadU8 ixPtr 0) == opBeginGuard)
-    Err.invalidInstructionData
-  let global ← acct 1
-  let instructions ← acct 2
-  SolanaM.require (← AccountView.isSigner caller) Err.missingRequiredSignature
-  checkWritable global
-  checkProgramOwned global programId
-  SolanaM.require ((← AccountView.dataLen global) == SZRLean.AccountLayout.Global.size.toUInt64)
-    Err.invalidAccountData
-  SolanaM.require ((← AccountView.readDataU8 global
-    SZRLean.AccountLayout.Global.versionOffset.toUInt64) == SZRLean.AccountLayout.version)
-    Err.invalidAccountData
-  let bump ← AccountView.readDataU8 global SZRLean.AccountLayout.Global.bumpOffset.toUInt64
-  let zeroSeed ← stackAlloc 32
-  CPI.zeroWords zeroSeed 0 4
-  checkProgramAddress global tagGlobal zeroSeed bump programId
-  SolanaM.require (← SZRLean.InstructionSysvar.isCurrentInstructionFirst instructions)
-    Err.invalidInstructionData
-  let nextNonce ← checkedAdd64 (← AccountView.readDataU64 global
-    SZRLean.AccountLayout.Global.guardNonceOffset.toUInt64) 1
-  let nonce ← loadU64 ixPtr 1
-  SolanaM.require (nonce == nextNonce) Err.invalidInstructionData
-  SolanaM.require (← SZRLean.InstructionSysvar.firstInstructionMatches instructions programId
-    opBeginGuard nonce) Err.invalidInstructionData
-  AccountView.writeDataU64 global SZRLean.AccountLayout.Global.guardNonceOffset.toUInt64 nonce
-  let poolCount := n - 3
-  snapshotGuardPools 0 poolCount nonce poolCount programId
 
 private def validateAdapterRecord
     (adapterKey adapterRecord : AccountView) (programId : Ptr) : SolanaM Unit := do
@@ -1224,17 +1060,43 @@ private def setHookApproved
 private def registerVenue
     (adapterKey : AccountView) (n : UInt64) (ixPtr : Ptr) (ixLen : UInt64)
     (programId : Ptr) : SolanaM Unit := do
-  SolanaM.require (n == 6) Err.notEnoughAccountKeys
+  SolanaM.require (n == 7) Err.notEnoughAccountKeys
   SolanaM.require (ixLen == 10) Err.invalidInstructionData
   let global ← acct 1
+  -- The venue is one share token account (a LeanAMM vault, say), not an owner.
   let ownerKey ← acct 2
   let venue ← acct 3
   let adapterRecord ← acct 4
   let systemProgram ← acct 5
+  let holder ← acct 6
   SolanaM.require (← AccountView.isSigner adapterKey) Err.missingRequiredSignature
-  SolanaM.require (!(← pubkeyIsZero (AccountView.keyPtr ownerKey))) Err.invalidArgument
-  SolanaM.require (!(← pubkeyEq (AccountView.keyPtr ownerKey) (AccountView.keyPtr adapterKey)) &&
-    !(← pubkeyEq (AccountView.keyPtr ownerKey) programId)) Err.invalidArgument
+  SolanaM.require ((← AccountView.dataLen ownerKey) >= 165 &&
+    (← AccountView.readDataU8 ownerKey 108) == 1) Err.uninitializedAccount
+  -- Only an empty account becomes a venue: no balance has earned as an ordinary holder.
+  SolanaM.require ((← AccountView.readDataU64 ownerKey 64) == 0) Err.invalidArgument
+  checkProgramOwned holder programId
+  checkWritable holder
+  SolanaM.require ((← AccountView.dataLen holder) == SZRLean.AccountLayout.Holder.size.toUInt64 &&
+    (← AccountView.readDataU8 holder SZRLean.AccountLayout.Holder.versionOffset.toUInt64) ==
+      SZRLean.AccountLayout.version) Err.invalidAccountData
+  SolanaM.require (← pubkeyEq (AccountView.dataPtr holder +
+    SZRLean.AccountLayout.Holder.tokenAccountKeyOffset.toUInt64) (AccountView.keyPtr ownerKey))
+    Err.invalidAccountData
+  checkCanonicalProgramAddress holder tagHolder (AccountView.keyPtr ownerKey)
+    (← AccountView.readDataU8 holder SZRLean.AccountLayout.Holder.bumpOffset.toUInt64) programId
+  AccountView.writeDataU8 holder SZRLean.AccountLayout.Holder.venueOffset.toUInt64 1
+  -- A Token-2022 account whose owner is not Global custody, the protocol recipient or the adapter:
+  -- the hook never settles Global's records, so a Global venue would pay out stale fees.
+  let token2022 ← stackAlloc 32
+  storeU64 token2022 0 SZRLean.TransferHook.token2022Key0
+  storeU64 token2022 8 SZRLean.TransferHook.token2022Key1
+  storeU64 token2022 16 SZRLean.TransferHook.token2022Key2
+  storeU64 token2022 24 SZRLean.TransferHook.token2022Key3
+  SolanaM.require (← pubkeyEq (AccountView.ownerPtr ownerKey) token2022) Err.illegalOwner
+  let tokenOwner := AccountView.dataPtr ownerKey + 32
+  SolanaM.require (!(← pubkeyIsZero tokenOwner) &&
+    !(← pubkeyEq tokenOwner (AccountView.keyPtr adapterKey)) &&
+    !(← pubkeyEq tokenOwner programId)) Err.invalidArgument
   checkProgramOwned global programId
   SolanaM.require ((← AccountView.dataLen global) == SZRLean.AccountLayout.Global.size.toUInt64)
     Err.invalidAccountData
@@ -1247,9 +1109,8 @@ private def registerVenue
     Err.illegalOwner
   let bump ← loadU8 ixPtr 1
   let topUp ← loadU64 ixPtr 2
-  SolanaM.require (!(← pubkeyEq (AccountView.keyPtr ownerKey) (AccountView.keyPtr global)))
-    Err.invalidArgument
-  SolanaM.require (!(← pubkeyEq (AccountView.keyPtr ownerKey)
+  SolanaM.require (!(← pubkeyEq tokenOwner (AccountView.keyPtr global))) Err.invalidArgument
+  SolanaM.require (!(← pubkeyEq tokenOwner
     (AccountView.dataPtr global + SZRLean.AccountLayout.Global.protocolOffset.toUInt64)))
     Err.invalidArgument
   CPI.checkSystemProg systemProgram
@@ -1275,60 +1136,6 @@ private def registerVenue
   CPI.zeroWords emptyKey 0 4
   emitTokenEvent eventVenueRegistered emptyKey (AccountView.keyPtr ownerKey)
     (AccountView.keyPtr adapterKey) (AccountView.keyPtr venue) activationSlot 0
-
-private def initializeVenueGuard
-    (payer : AccountView) (n : UInt64) (ixPtr : Ptr) (ixLen : UInt64)
-    (programId : Ptr) : SolanaM Unit := do
-  SolanaM.require (n == 6) Err.notEnoughAccountKeys
-  SolanaM.require (ixLen == 10 && (← loadU8 ixPtr 0) == opInitializeVenueGuard)
-    Err.invalidInstructionData
-  let pool ← acct 1
-  let venueOwner ← acct 2
-  let venue ← acct 3
-  let guard ← acct 4
-  let systemProgram ← acct 5
-  SolanaM.require (← AccountView.isSigner payer) Err.missingRequiredSignature
-  checkProgramOwned pool programId
-  SolanaM.require ((← AccountView.dataLen pool) == SZRLean.AccountLayout.Pool.size.toUInt64)
-    Err.invalidAccountData
-  let poolId ← AccountView.readDataU64 pool SZRLean.AccountLayout.Pool.poolIdOffset.toUInt64
-  let poolBump ← AccountView.readDataU8 pool SZRLean.AccountLayout.Pool.poolBumpOffset.toUInt64
-  let poolSeed ← stackAlloc 32
-  CPI.zeroWords poolSeed 0 4
-  storeU64 poolSeed 0 poolId
-  checkProgramAddress pool tagPool poolSeed poolBump programId
-  SolanaM.require (← pubkeyEq (AccountView.ownerPtr venue) programId) Err.illegalOwner
-  SolanaM.require ((← AccountView.dataLen venue) == SZRLean.AccountLayout.Venue.size.toUInt64)
-    Err.invalidAccountData
-  SolanaM.require (← pubkeyEq (AccountView.dataPtr venue +
-    SZRLean.AccountLayout.Venue.ownerKeyOffset.toUInt64) (AccountView.keyPtr venueOwner))
-    Err.invalidAccountData
-  SolanaM.require ((← AccountView.readDataU8 venue
-    SZRLean.AccountLayout.Venue.isVenueOffset.toUInt64) == 1) Err.invalidAccountData
-  let venueBump ← AccountView.readDataU8 venue SZRLean.AccountLayout.Venue.bumpOffset.toUInt64
-  checkProgramAddress venue tagVenue (AccountView.keyPtr venueOwner) venueBump programId
-  checkWritable guard
-  SolanaM.require ((← AccountView.dataLen guard) == 0) Err.accountAlreadyInitialized
-  SolanaM.require (← pubkeyEq (AccountView.ownerPtr guard)
-    (AccountView.keyPtr systemProgram)) Err.illegalOwner
-  CPI.checkSystemProg systemProgram
-  let guardBump ← loadU8 ixPtr 1
-  let topUp ← loadU64 ixPtr 2
-  checkVenueGuardAddress guard pool venue guardBump programId
-  if topUp > 0 then CPI.systemTransfer systemProgram payer guard topUp
-  systemAllocateVenueGuardSigned systemProgram guard pool venue
-    SZRLean.AccountLayout.VenueGuard.size.toUInt64 guardBump
-  systemAssignVenueGuardSigned systemProgram guard (AccountView.keyPtr pool)
-    (AccountView.keyPtr venue) programId guardBump
-  CPI.zeroWords (AccountView.dataPtr guard) 0
-    (SZRLean.AccountLayout.VenueGuard.size.toUInt64 >>> 3)
-  AccountView.writeDataU8 guard SZRLean.AccountLayout.VenueGuard.versionOffset.toUInt64
-    SZRLean.AccountLayout.version
-  AccountView.writeDataU8 guard SZRLean.AccountLayout.VenueGuard.bumpOffset.toUInt64 guardBump
-  pubkeyCopy (AccountView.dataPtr guard + SZRLean.AccountLayout.VenueGuard.poolKeyOffset.toUInt64)
-    (AccountView.keyPtr pool)
-  pubkeyCopy (AccountView.dataPtr guard + SZRLean.AccountLayout.VenueGuard.venueKeyOffset.toUInt64)
-    (AccountView.keyPtr venue)
 
 private def setVenueAdapter
     (manager : AccountView) (n : UInt64) (_ixPtr : Ptr) (ixLen : UInt64)
@@ -1363,6 +1170,8 @@ private def setVenueAdapter
     Err.invalidAccountData
   SolanaM.require ((← AccountView.readDataU8 venue
     SZRLean.AccountLayout.Venue.isVenueOffset.toUInt64) == 1) Err.invalidAccountData
+  SolanaM.require ((← AccountView.readDataU8 venue
+    SZRLean.AccountLayout.Venue.stakedOffset.toUInt64) == 0) Err.invalidArgument
   checkWritable venue
   pubkeyCopy (AccountView.dataPtr venue + SZRLean.AccountLayout.Venue.adapterOffset.toUInt64)
     (AccountView.keyPtr adapterKey)
@@ -1895,7 +1704,7 @@ private def writeInnerPoolMetas
   let innerKey := AccountView.dataPtr pool +
     (SZRLean.AccountLayout.Pool.innerPoolKeyOffset tokenIndex.toNat).toUInt64
   let nextIndex ← if ← pubkeyIsZero innerKey then pure innerIndex else do
-    let entryOffset := 16 + (5 + innerIndex) * 35
+    let entryOffset := 16 + (3 + innerIndex) * 35
     AccountView.writeDataU8 validation entryOffset 0
     pubkeyCopy (AccountView.dataPtr validation + entryOffset + 1) innerKey
     AccountView.writeDataU8 validation (entryOffset + 33) 0
@@ -1912,39 +1721,6 @@ decreasing_by
   rw [UInt64.toNat_sub_of_le, h1]
   · omega
   · exact UInt64.le_iff_toNat_le.mpr (by rw [h1]; omega)
-
-private def writeVenueGuardMeta
-    (validation : AccountView) (index sourceVenueIndex : UInt64) : SolanaM Unit := do
-  let entryOffset := 16 + index * 35
-  AccountView.writeDataU8 validation entryOffset 1
-  let config := AccountView.dataPtr validation + entryOffset + 1
-  storeU8 config 0 1
-  storeU8 config 1 4
-  storeU8 config 2 0x76
-  storeU8 config 3 0x67
-  storeU8 config 4 0x72
-  storeU8 config 5 0x64
-  storeU8 config 6 3
-  storeU8 config 7 5
-  storeU8 config 8 3
-  storeU8 config 9 sourceVenueIndex.toUInt8
-  AccountView.writeDataU8 validation (entryOffset + 33) 0
-  AccountView.writeDataU8 validation (entryOffset + 34) 1
-
-private def writeLiteralMeta
-    (validation : AccountView) (index : UInt64) (key : Ptr) : SolanaM Unit := do
-  let entryOffset := 16 + index * 35
-  AccountView.writeDataU8 validation entryOffset 0
-  pubkeyCopy (AccountView.dataPtr validation + entryOffset + 1) key
-  AccountView.writeDataU8 validation (entryOffset + 33) 0
-  AccountView.writeDataU8 validation (entryOffset + 34) 0
-
--- Writes into a caller buffer: a stackAlloc'd result would dangle once this returns.
-private def instructionsSysvarKey (key : Ptr) : SolanaM Unit := do
-  storeU64 key 0 0x66d17b1817d5a706
-  storeU64 key 8 0xc0c2fd5504d4da35
-  storeU64 key 16 0xa57556218fc624c1
-  storeU64 key 24 0x000000085fcbbadb
 
 private def initializeHookMetaList
     (payer : AccountView) (n : UInt64) (ixPtr : Ptr) (ixLen : UInt64)
@@ -1995,13 +1771,13 @@ private def initializeHookMetaList
     SZRLean.AccountLayout.Pool.innerPoolCountOffset.toUInt64
   SolanaM.require (innerCount <= tokenCount) Err.invalidAccountData
   let innerCount64 := innerCount.toUInt64
-  let validationSize := 331 + innerCount64 * 35
-  let metaValueLength := 319 + innerCount64 * 35
-  let metaCount := 9 + innerCount64
+  let validationSize := 121 + innerCount64 * 35
+  let metaValueLength := 109 + innerCount64 * 35
+  let metaCount := 3 + innerCount64
   if topUp > 0 then CPI.systemTransfer systemProgram payer validation topUp
   allocateValidationSigned systemProgram validation mint validationBump validationSize
   assignValidationSigned systemProgram validation mint programId validationBump
-  CPI.zeroWords (AccountView.dataPtr validation) 0 23
+  CPI.zeroWords (AccountView.dataPtr validation) 0 15
   AccountView.writeDataU64 validation 0 SZRLean.TransferHook.executeDiscriminator
   AccountView.writeDataU32 validation 8 metaValueLength.toUInt32
   AccountView.writeDataU32 validation 12 metaCount.toUInt32
@@ -2021,24 +1797,7 @@ private def initializeHookMetaList
   AccountView.writeDataU8 validation 119 0
   AccountView.writeDataU8 validation 120 1
 
-  AccountView.writeDataU8 validation 121 1
-  AccountView.writeDataU64 validation 122 0x0004756e65760401
-  AccountView.writeDataU64 validation 130 0x0000000000002020
-  AccountView.writeDataU8 validation 154 0
-  AccountView.writeDataU8 validation 155 0
-
-  AccountView.writeDataU8 validation 156 1
-  AccountView.writeDataU64 validation 157 0x0204756e65760401
-  AccountView.writeDataU64 validation 165 0x0000000000002020
-  AccountView.writeDataU8 validation 189 0
-  AccountView.writeDataU8 validation 190 0
   writeInnerPoolMetas pool validation 0 tokenCount.toUInt64 0 tokenCount.toUInt64
-  writeVenueGuardMeta validation (5 + innerCount64) 8
-  writeVenueGuardMeta validation (6 + innerCount64) 9
-  writeLiteralMeta validation (7 + innerCount64) (AccountView.keyPtr global)
-  let instructionsKey ← stackAlloc 32
-  instructionsSysvarKey instructionsKey
-  writeLiteralMeta validation (8 + innerCount64) instructionsKey
 
 private def emitLiquidityEvent
     (kind : UInt32) (pool user : AccountView) (shares deferMask count : UInt64)
@@ -2061,7 +1820,7 @@ private def emitLiquidityEvent
 
 /-- Token group `index` is `(mint, vault, source, token program, asset)` at
     `base + 5 * index`; `innerAt`/`hookAt` index the next nested share's inner Pool and its
-    nine-account hook bundle. -/
+    four-account hook bundle (holders, validation, hook program). -/
 private def pullStartTokens
     (pool creator global : AccountView) (ixPtr : Ptr)
     (index count fuel : UInt64) (amounts : Ptr) (base innerAt hookAt : UInt64)
@@ -2124,9 +1883,8 @@ private def pullStartTokens
   let (nextInnerPool, nextHook) ← if isShareMint then do
     transferCheckedWithShareHook tokenProgram source mint vault creator global (← acct innerAt)
       (← acct hookAt) (← acct (hookAt + 1)) (← acct (hookAt + 2)) (← acct (hookAt + 3))
-      (← acct (hookAt + 4)) (← acct (hookAt + 5)) (← acct (hookAt + 6)) (← acct (hookAt + 7))
-      (← acct (hookAt + 8)) amount decimals programId 0
-    pure (innerAt + 1, hookAt + 9)
+      amount decimals programId 0
+    pure (innerAt + 1, hookAt + 4)
   else
     CPI.tokenTransferChecked tokenProgram source mint vault creator amount decimals
     pure (innerAt, hookAt)
@@ -2420,7 +2178,7 @@ private def startPool
     (← AccountView.readDataU64 creatorShares 64) == 0) Err.invalidAccountData
   let authorityBump ← AccountView.readDataU8 pool
     SZRLean.AccountLayout.Pool.authorityBumpOffset.toUInt64
-  SolanaM.require (n == 9 + 5 * count + 10 * innerPoolCount.toUInt64)
+  SolanaM.require (n == 9 + 5 * count + 5 * innerPoolCount.toUInt64)
     Err.notEnoughAccountKeys
   let innerPools := 9 + 5 * count
   let hookAccounts := innerPools + innerPoolCount.toUInt64
@@ -2516,9 +2274,8 @@ private def joinTokens
   let (nextInnerPool, nextHook) ← if isShareMint then do
     transferCheckedWithShareHook tokenProgram source mint vault user global (← acct innerAt)
       (← acct hookAt) (← acct (hookAt + 1)) (← acct (hookAt + 2)) (← acct (hookAt + 3))
-      (← acct (hookAt + 4)) (← acct (hookAt + 5)) (← acct (hookAt + 6)) (← acct (hookAt + 7))
-      (← acct (hookAt + 8)) amount decimals programId 0
-    pure (innerAt + 1, hookAt + 9)
+      amount decimals programId 0
+    pure (innerAt + 1, hookAt + 4)
   else
     CPI.tokenTransferChecked tokenProgram source mint vault user amount decimals
     pure (innerAt, hookAt)
@@ -2641,9 +2398,8 @@ private def exitTokens
         Err.invalidAccountData
       transferFromGlobalWithShareHook tokenProgram vault mint destination global (← acct innerAt)
         (← acct hookAt) (← acct (hookAt + 1)) (← acct (hookAt + 2)) (← acct (hookAt + 3))
-        (← acct (hookAt + 4)) (← acct (hookAt + 5)) (← acct (hookAt + 6)) (← acct (hookAt + 7))
-        (← acct (hookAt + 8)) amount decimals programId
-    pure (innerAt + 1, hookAt + 9)
+        amount decimals programId
+    pure (innerAt + 1, hookAt + 4)
   else
     if amount > 0 && !deferToken then
       transferFromGlobal tokenProgram vault mint destination global amount decimals
@@ -2746,7 +2502,7 @@ private def liquidityContext
     innerPoolCount.toUInt64 <= tokenCount)
     Err.invalidAccountData
   SolanaM.require (n == 8 + (5 + if isExit then 1 else 0) * tokenCount +
-    10 * innerPoolCount.toUInt64 + if isExit then 1 else 0)
+    5 * innerPoolCount.toUInt64 + if isExit then 1 else 0)
     Err.notEnoughAccountKeys
   SolanaM.require ((← AccountView.readDataU8 holder
     SZRLean.AccountLayout.Holder.feeCountOffset.toUInt64).toUInt64 == feeCount)
@@ -2821,7 +2577,7 @@ private def exitPool
   let innerCount ← AccountView.readDataU8 pool
     SZRLean.AccountLayout.Pool.innerPoolCountOffset.toUInt64
   let hookAccounts := innerPools + innerCount.toUInt64
-  let systemProgram ← acct (hookAccounts + innerCount.toUInt64 * 9)
+  let systemProgram ← acct (hookAccounts + innerCount.toUInt64 * 4)
   CPI.checkSystemProg systemProgram
   syncInnerPoolsLoop pool innerPools 0 count count now supply programId
   settleLiquidityFees pool holder balance feeCount 0 feeCount
@@ -2882,7 +2638,7 @@ private def claimFeesCore
     SZRLean.AccountLayout.Pool.innerPoolCountOffset.toUInt64
   SolanaM.require (innerPoolCount <= 8) Err.invalidAccountData
   SolanaM.require (n == 13 + innerPoolCount.toUInt64 +
-    (if isHooked then 9 else 0) + extraAccountCount) Err.notEnoughAccountKeys
+    (if isHooked then 4 else 0) + extraAccountCount) Err.notEnoughAccountKeys
   SolanaM.require ((← AccountView.readDataU8 pool
     SZRLean.AccountLayout.Pool.versionOffset.toUInt64) == SZRLean.AccountLayout.version)
     Err.invalidAccountData
@@ -3007,8 +2763,7 @@ private def claimFeesCore
       let innerPool ← findInnerPoolForShare innerPools mint innerPoolCount.toUInt64
       let h := hookAccounts
       transferFromGlobalWithShareHook tokenProgram vault mint destination global innerPool
-        (← acct h) (← acct (h + 1)) (← acct (h + 2)) (← acct (h + 3)) (← acct (h + 4))
-        (← acct (h + 5)) (← acct (h + 6)) (← acct (h + 7)) (← acct (h + 8))
+        (← acct h) (← acct (h + 1)) (← acct (h + 2)) (← acct (h + 3))
         earned decimals programId
     else
       transferFromGlobal tokenProgram vault mint destination global earned decimals
@@ -3175,7 +2930,9 @@ private def claimVenueFees
     SZRLean.AccountLayout.Venue.adapterOffset.toUInt64) (AccountView.keyPtr adapterKey))
     Err.invalidArgument
   let hookAccounts := afterInnerPools + 3
-  claimFeesCore adapterKey (AccountView.keyPtr venueOwnerKey) hookAccounts eventCollected 3 n
+  SolanaM.require (← pubkeyEq (AccountView.keyPtr (← acct 5)) (AccountView.keyPtr venueOwnerKey))
+    Err.invalidAccountData
+  claimFeesCore adapterKey (AccountView.dataPtr (← acct 5) + 32) hookAccounts eventCollected 3 n
     ixPtr ixLen programId
 
 @[noinline] private def venueFeesToProtocol
@@ -3256,6 +3013,8 @@ private def claimVenueFees
   checkProgramAddress adapterRecord tagAdapter adapterKey adapterBump programId
   SolanaM.require ((← AccountView.readDataU8 adapterRecord
     SZRLean.AccountLayout.Adapter.approvedOffset.toUInt64) == 0) Err.invalidArgument
+  SolanaM.require ((← AccountView.readDataU8 venueRecord
+    SZRLean.AccountLayout.Venue.stakedOffset.toUInt64) == 0) Err.invalidArgument
   requireShareMintLength pool shareMint
   SolanaM.require ((← AccountView.readDataU8 shareMint 45) == 1) Err.uninitializedAccount
   SolanaM.require ((← AccountView.readDataU8 shareMint 44) == 18) Err.invalidAccountData
@@ -3273,7 +3032,7 @@ private def claimVenueFees
   SolanaM.require ((← AccountView.dataLen shareAccount) >= 165) Err.accountDataTooSmall
   SolanaM.require (← pubkeyEq (AccountView.dataPtr shareAccount) (AccountView.keyPtr shareMint))
     Err.invalidAccountData
-  SolanaM.require (← pubkeyEq (AccountView.dataPtr shareAccount + 32)
+  SolanaM.require (← pubkeyEq (AccountView.keyPtr shareAccount)
     (AccountView.keyPtr venueOwnerKey)) Err.invalidAccountData
   SolanaM.require ((← AccountView.readDataU8 shareAccount 108) == 1) Err.uninitializedAccount
   SolanaM.require ((← AccountView.dataLen holder) == SZRLean.AccountLayout.Holder.size.toUInt64)
@@ -3336,7 +3095,7 @@ private def payProtocol
   let mintLen ← AccountView.dataLen mint
   let isHooked ← checkPoolMintExtensions mint tokenProgram programId
   SolanaM.require (mintLen >= 82) Err.invalidAccountData
-  SolanaM.require (n == if isHooked then 19 else 9) Err.notEnoughAccountKeys
+  SolanaM.require (n == if isHooked then 14 else 9) Err.notEnoughAccountKeys
   SolanaM.require ((← AccountView.dataLen vault) >= 165 &&
     (← AccountView.dataLen destination) >= 165) Err.accountDataTooSmall
   checkProgramOwned global programId
@@ -3428,19 +3187,13 @@ private def payProtocol
       let innerPool ← acct 9
       let sourceHolder ← acct 10
       let destinationHolder ← acct 11
-      let sourceVenue ← acct 12
-      let destinationVenue ← acct 13
-      let sourceGuard ← acct 14
-      let destinationGuard ← acct 15
-      let instructions ← acct 16
-      let validation ← acct 17
-      let hookProgram ← acct 18
+      let validation ← acct 12
+      let hookProgram ← acct 13
       let now ← SZRLean.FeeAccounting.timestamp
       let supply ← AccountView.readDataU64 pool SZRLean.AccountLayout.Pool.supplyOffset.toUInt64
       syncInnerPool pool innerPool index now supply programId
       transferFromGlobalWithShareHook tokenProgram vault mint destination global innerPool
-        sourceHolder destinationHolder sourceVenue destinationVenue sourceGuard destinationGuard
-        instructions validation hookProgram
+        sourceHolder destinationHolder validation hookProgram
         owed decimals programId
     else
       transferFromGlobal tokenProgram vault mint destination global owed decimals
@@ -3587,7 +3340,7 @@ private def donate
   let mintLen ← AccountView.dataLen mint
   let isHooked ← checkPoolMintExtensions mint tokenProgram programId
   SolanaM.require (mintLen >= 82) Err.invalidAccountData
-  SolanaM.require (n == if isHooked then 19 else 9) Err.notEnoughAccountKeys
+  SolanaM.require (n == if isHooked then 14 else 9) Err.notEnoughAccountKeys
   SolanaM.require (← AccountView.isSigner donor) Err.missingRequiredSignature
   validateSwapPool global pool authority programId
   SolanaM.require (← AccountView.isWritable pool) Err.invalidAccountData
@@ -3667,16 +3420,10 @@ private def donate
   if isHooked then
     let sourceHolder ← acct 10
     let destinationHolder ← acct 11
-    let sourceVenue ← acct 12
-    let destinationVenue ← acct 13
-    let sourceGuard ← acct 14
-    let destinationGuard ← acct 15
-    let instructions ← acct 16
-    let validation ← acct 17
-    let hookProgram ← acct 18
+    let validation ← acct 12
+    let hookProgram ← acct 13
     transferCheckedWithShareHook tokenProgram source mint vault donor global innerPool sourceHolder
-      destinationHolder sourceVenue destinationVenue sourceGuard destinationGuard instructions
-      validation hookProgram amount decimals
+      destinationHolder validation hookProgram amount decimals
       programId 0
   else
     CPI.tokenTransferChecked tokenProgram source mint vault donor amount decimals
@@ -3783,39 +3530,25 @@ private def ensureRouteHookBundle
     syncInnerPool pool innerPool index now supply programId
     return slot + 80
   let hookRemaining ← loadU64 hookState 8
-  SolanaM.require (hookRemaining >= 13) Err.notEnoughAccountKeys
+  SolanaM.require (hookRemaining >= 6) Err.notEnoughAccountKeys
   let h ← loadU64 hookState 0
   let innerPool ← acct h
   let traderHolder ← acct (h + 1)
   let recipientHolder ← acct (h + 2)
   let globalHolder ← acct (h + 3)
-  let traderVenue ← acct (h + 4)
-  let recipientVenue ← acct (h + 5)
-  let globalVenue ← acct (h + 6)
-  let traderGuard ← acct (h + 7)
-  let recipientGuard ← acct (h + 8)
-  let globalGuard ← acct (h + 9)
-  let instructions ← acct (h + 10)
-  let validation ← acct (h + 11)
-  let hookProgram ← acct (h + 12)
-  let next := h + 13
+  let validation ← acct (h + 4)
+  let hookProgram ← acct (h + 5)
+  let next := h + 6
   SolanaM.require (← SZRLean.TransferHook.mintUsesThisHook mint programId)
     Err.invalidAccountData
   storeU64 slot 80 innerPool
   storeU64 slot 88 traderHolder
   storeU64 slot 96 recipientHolder
   storeU64 slot 104 globalHolder
-  storeU64 slot 112 traderVenue
-  storeU64 slot 120 recipientVenue
-  storeU64 slot 128 globalVenue
-  storeU64 slot 136 traderGuard
-  storeU64 slot 144 recipientGuard
-  storeU64 slot 152 globalGuard
-  storeU64 slot 160 instructions
-  storeU64 slot 168 validation
-  storeU64 slot 176 hookProgram
+  storeU64 slot 112 validation
+  storeU64 slot 120 hookProgram
   storeU64 hookState 0 next
-  storeU64 hookState 8 (hookRemaining - 13)
+  storeU64 hookState 8 (hookRemaining - 6)
   syncInnerPool pool innerPool index now supply programId
   return slot + 80
 
@@ -4115,16 +3848,10 @@ private def settleRouteNet
       let innerPool : AccountView ← rawLoadU64 bundle
       let traderHolder : AccountView ← rawLoadU64 (bundle + 8)
       let globalHolder : AccountView ← rawLoadU64 (bundle + 24)
-      let traderVenue : AccountView ← rawLoadU64 (bundle + 32)
-      let globalVenue : AccountView ← rawLoadU64 (bundle + 48)
-      let traderGuard : AccountView ← rawLoadU64 (bundle + 56)
-      let globalGuard : AccountView ← rawLoadU64 (bundle + 72)
-      let instructions : AccountView ← rawLoadU64 (bundle + 80)
-      let validation : AccountView ← rawLoadU64 (bundle + 88)
-      let hookProgram : AccountView ← rawLoadU64 (bundle + 96)
+      let validation : AccountView ← rawLoadU64 (bundle + 32)
+      let hookProgram : AccountView ← rawLoadU64 (bundle + 40)
       transferCheckedWithShareHook tokenProgram source mint vault trader global innerPool
-        traderHolder globalHolder traderVenue globalVenue traderGuard globalGuard instructions
-        validation hookProgram
+        traderHolder globalHolder validation hookProgram
         amountLow decimals programId 0
     else
       CPI.tokenTransferChecked tokenProgram source mint vault trader amountLow decimals
@@ -4150,16 +3877,10 @@ private def settleRouteNet
       let innerPool : AccountView ← rawLoadU64 bundle
       let recipientHolder : AccountView ← rawLoadU64 (bundle + 16)
       let globalHolder : AccountView ← rawLoadU64 (bundle + 24)
-      let recipientVenue : AccountView ← rawLoadU64 (bundle + 40)
-      let globalVenue : AccountView ← rawLoadU64 (bundle + 48)
-      let globalGuard : AccountView ← rawLoadU64 (bundle + 72)
-      let recipientGuard : AccountView ← rawLoadU64 (bundle + 64)
-      let instructions : AccountView ← rawLoadU64 (bundle + 80)
-      let validation : AccountView ← rawLoadU64 (bundle + 88)
-      let hookProgram : AccountView ← rawLoadU64 (bundle + 96)
+      let validation : AccountView ← rawLoadU64 (bundle + 32)
+      let hookProgram : AccountView ← rawLoadU64 (bundle + 40)
       transferFromGlobalWithShareHook tokenProgram vault mint destination global innerPool
-        globalHolder recipientHolder globalVenue recipientVenue globalGuard recipientGuard
-        instructions validation hookProgram
+        globalHolder recipientHolder validation hookProgram
         amountLow decimals programId
     else
       transferFromGlobal tokenProgram vault mint destination global amountLow decimals
@@ -4628,20 +4349,18 @@ private def swapPool
   SolanaM.require (mintInLen >= 82 && mintOutLen >= 82) Err.invalidAccountData
   let inputHook ← checkPoolMintExtensions mintIn programIn programId
   let outputHook ← checkPoolMintExtensions mintOut programOut programId
-  let hookAccountCount := (if inputHook then 10 else 0) + (if outputHook then 10 else 0)
+  let hookAccountCount := (if inputHook then 5 else 0) + (if outputHook then 5 else 0)
   let poolHookExtraCount := (← loadU8 ixPtr 28).toUInt64
   SolanaM.require (poolHookExtraCount <= maxPoolHookExtras) Err.invalidInstructionData
   let hookStart : UInt64 := 14
-  let afterInputBundle := hookStart + if inputHook then 10 else 0
-  let afterTransferHooks := afterInputBundle + if outputHook then 10 else 0
-  let (innerIn, sourceHolderIn, destinationHolderIn, sourceVenueIn, destinationVenueIn,
-    sourceGuardIn, destinationGuardIn, instructionsIn, validationIn, hookProgramIn) ←
+  let afterInputBundle := hookStart + if inputHook then 5 else 0
+  let afterTransferHooks := afterInputBundle + if outputHook then 5 else 0
+  let (innerIn, sourceHolderIn, destinationHolderIn, validationIn, hookProgramIn) ←
     if inputHook then readShareHookBundle hookStart
-    else pure (trader, trader, trader, trader, trader, trader, trader, trader, trader, trader)
-  let (innerOut, sourceHolderOut, destinationHolderOut, sourceVenueOut, destinationVenueOut,
-    sourceGuardOut, destinationGuardOut, instructionsOut, validationOut, hookProgramOut) ←
+    else pure (trader, trader, trader, trader, trader)
+  let (innerOut, sourceHolderOut, destinationHolderOut, validationOut, hookProgramOut) ←
     if outputHook then readShareHookBundle afterInputBundle
-    else pure (trader, trader, trader, trader, trader, trader, trader, trader, trader, trader)
+    else pure (trader, trader, trader, trader, trader)
   let poolHookFlags ← AccountView.readDataU8 pool
     SZRLean.AccountLayout.Pool.hookFlagsOffset.toUInt64
   SolanaM.require (poolHookFlags <= 3) Err.invalidAccountData
@@ -4831,17 +4550,13 @@ private def swapPool
   let decimalsOut ← rawLoadU8 (configOut + 104)
   if inputHook then
     transferCheckedWithShareHook programIn sourceIn mintIn vaultIn trader global innerIn
-      sourceHolderIn destinationHolderIn sourceVenueIn destinationVenueIn sourceGuardIn
-      destinationGuardIn instructionsIn validationIn
-      hookProgramIn quoteAmountIn decimalsIn programId 0
+      sourceHolderIn destinationHolderIn validationIn hookProgramIn quoteAmountIn decimalsIn programId 0
   else
     CPI.tokenTransferChecked programIn sourceIn mintIn vaultIn trader quoteAmountIn decimalsIn
   addAssetLiability assetIn quoteAmountIn
   if outputHook then
     transferFromGlobalWithShareHook programOut vaultOut mintOut destinationOut global innerOut
-      sourceHolderOut destinationHolderOut sourceVenueOut destinationVenueOut sourceGuardOut
-      destinationGuardOut instructionsOut validationOut
-      hookProgramOut quoteAmountOut decimalsOut programId
+      sourceHolderOut destinationHolderOut validationOut hookProgramOut quoteAmountOut decimalsOut programId
   else
     transferFromGlobal programOut vaultOut mintOut destinationOut global quoteAmountOut decimalsOut
   subtractAssetLiability assetOut quoteAmountOut
@@ -4858,6 +4573,514 @@ private def swapPool
   if hasPoolHook && (poolHookFlags &&& 2) != 0 && !nestedHookCaller then
     requirePoolHookCallback poolHookInstructions poolHookProgram pool global trader mintIn mintOut
       poolHookExtraCount false quoteAmountIn quoteAmountOut
+
+/-! ## LeanAMM V2 position staking (opcodes 25–28)
+
+A venue's index-pool fees go to the LPs of the LeanAMM pool whose vault it is, by staked
+liquidity. Stakers hand their position NFT to the stake pool; the program never calls LeanAMM.
+Before staked liquidity changes, every fee slot is harvested: the venue's newly earned fees are
+added to the per-liquidity accumulator, or go to the protocol when nothing is staked. The fees
+stay booked as the venue holder's until a staker claims them.
+
+Accounts 0–8 are shared: signer, Global, Pool (w), share mint, venue share account, venue
+holder (w), Venue record (w), stake pool (w), LeanAMM pool; inner Pools come last. -/
+
+def leanAmmKey0 : UInt64 := 0x66ff2f90e637ebc2 -- E7t84KhzNoYonT5UmzYKPVvW3WJKazj2Q34A1fhiCDJs
+def leanAmmKey1 : UInt64 := 0xc75182373f509181
+def leanAmmKey2 : UInt64 := 0x3377b53e8fdaebd6
+def leanAmmKey3 : UInt64 := 0x842e4232a7b1de85
+def leanAmmPoolMagic : UInt64 := 0x324d4d414e41454c
+def leanAmmPositionMagic : UInt64 := 0x32534f504e41454c
+
+@[noinline] private def requireLeanAmmOwned (account : AccountView) (size : UInt64) (magic : UInt64) :
+    SolanaM Unit := do
+  let amm ← stackAlloc 32
+  storeU64 amm 0 leanAmmKey0
+  storeU64 amm 8 leanAmmKey1
+  storeU64 amm 16 leanAmmKey2
+  storeU64 amm 24 leanAmmKey3
+  SolanaM.require (← pubkeyEq (AccountView.ownerPtr account) amm) Err.illegalOwner
+  SolanaM.require ((← AccountView.dataLen account) == size) Err.invalidAccountData
+  SolanaM.require ((← AccountView.readDataU64 account 0) == magic) Err.invalidAccountData
+
+/-- Validate accounts 1–8 (and the inner Pools at `innerAt`), then release donations and sync
+inner pools so the venue's fees are current. -/
+@[noinline] private def checkStakeHead (innerAt n : UInt64) (readAmm : Bool) (programId : Ptr) :
+    SolanaM Unit := do
+  let global ← acct 1
+  let pool ← acct 2
+  let shareMint ← acct 3
+  let venue ← acct 4
+  let holder ← acct 5
+  let venueRecord ← acct 6
+  let ammPool ← acct 8
+  checkProgramOwned global programId
+  SolanaM.require ((← AccountView.dataLen global) == SZRLean.AccountLayout.Global.size.toUInt64)
+    Err.invalidAccountData
+  let globalSeed ← stackAlloc 32
+  CPI.zeroWords globalSeed 0 4
+  checkProgramAddress global tagGlobal globalSeed 255 programId
+  checkProgramOwned pool programId
+  checkWritable pool
+  SolanaM.require ((← AccountView.dataLen pool) == SZRLean.AccountLayout.Pool.size.toUInt64 &&
+    (← AccountView.readDataU8 pool SZRLean.AccountLayout.Pool.versionOffset.toUInt64) ==
+      SZRLean.AccountLayout.version &&
+    (← AccountView.readDataU8 pool SZRLean.AccountLayout.Pool.startedOffset.toUInt64) == 1)
+    Err.invalidAccountData
+  let poolSeed ← stackAlloc 32
+  CPI.zeroWords poolSeed 0 4
+  storeU64 poolSeed 0 (← AccountView.readDataU64 pool SZRLean.AccountLayout.Pool.poolIdOffset.toUInt64)
+  checkProgramAddress pool tagPool poolSeed
+    (← AccountView.readDataU8 pool SZRLean.AccountLayout.Pool.poolBumpOffset.toUInt64) programId
+  let innerCount ← AccountView.readDataU8 pool
+    SZRLean.AccountLayout.Pool.innerPoolCountOffset.toUInt64
+  SolanaM.require (innerCount <= 8 && n == innerAt + innerCount.toUInt64) Err.notEnoughAccountKeys
+  SolanaM.require (← pubkeyEq (AccountView.dataPtr pool +
+    SZRLean.AccountLayout.Pool.shareMintOffset.toUInt64) (AccountView.keyPtr shareMint))
+    Err.invalidAccountData
+  -- The venue: a share token account with its own holder record flagged as a venue.
+  let token2022 ← stackAlloc 32
+  storeU64 token2022 0 SZRLean.TransferHook.token2022Key0
+  storeU64 token2022 8 SZRLean.TransferHook.token2022Key1
+  storeU64 token2022 16 SZRLean.TransferHook.token2022Key2
+  storeU64 token2022 24 SZRLean.TransferHook.token2022Key3
+  SolanaM.require (← pubkeyEq (AccountView.ownerPtr venue) token2022) Err.illegalOwner
+  SolanaM.require ((← AccountView.dataLen venue) >= 165 &&
+    (← AccountView.readDataU8 venue 108) == 1) Err.uninitializedAccount
+  SolanaM.require (← pubkeyEq (AccountView.dataPtr venue) (AccountView.keyPtr shareMint))
+    Err.invalidAccountData
+  checkProgramOwned holder programId
+  checkWritable holder
+  SolanaM.require ((← AccountView.dataLen holder) == SZRLean.AccountLayout.Holder.size.toUInt64 &&
+    (← AccountView.readDataU8 holder SZRLean.AccountLayout.Holder.versionOffset.toUInt64) ==
+      SZRLean.AccountLayout.version &&
+    (← AccountView.readDataU8 holder SZRLean.AccountLayout.Holder.feeCountOffset.toUInt64) ==
+      (← AccountView.readDataU8 pool SZRLean.AccountLayout.Pool.feeCountOffset.toUInt64) &&
+    (← AccountView.readDataU8 holder SZRLean.AccountLayout.Holder.venueOffset.toUInt64) == 1)
+    Err.invalidAccountData
+  SolanaM.require (← pubkeyEq (AccountView.dataPtr holder +
+    SZRLean.AccountLayout.Holder.poolKeyOffset.toUInt64) (AccountView.keyPtr pool))
+    Err.invalidAccountData
+  SolanaM.require (← pubkeyEq (AccountView.dataPtr holder +
+    SZRLean.AccountLayout.Holder.tokenAccountKeyOffset.toUInt64) (AccountView.keyPtr venue))
+    Err.invalidAccountData
+  checkCanonicalProgramAddress holder tagHolder (AccountView.keyPtr venue)
+    (← AccountView.readDataU8 holder SZRLean.AccountLayout.Holder.bumpOffset.toUInt64) programId
+  checkProgramOwned venueRecord programId
+  SolanaM.require ((← AccountView.dataLen venueRecord) == SZRLean.AccountLayout.Venue.size.toUInt64 &&
+    (← AccountView.readDataU8 venueRecord SZRLean.AccountLayout.Venue.isVenueOffset.toUInt64) == 1)
+    Err.invalidAccountData
+  SolanaM.require (← pubkeyEq (AccountView.dataPtr venueRecord +
+    SZRLean.AccountLayout.Venue.ownerKeyOffset.toUInt64) (AccountView.keyPtr venue))
+    Err.invalidAccountData
+  checkProgramAddress venueRecord tagVenue (AccountView.keyPtr venue)
+    (← AccountView.readDataU8 venueRecord SZRLean.AccountLayout.Venue.bumpOffset.toUInt64) programId
+  -- The LeanAMM V2 pool whose A or B vault is this venue. Unstake and claim compare keys with
+  -- our own records only, so a LeanAMM upgrade cannot lock staked NFTs or fees.
+  if readAmm then
+    requireLeanAmmOwned ammPool 1024 leanAmmPoolMagic
+    SolanaM.require ((← pubkeyEq (AccountView.dataPtr ammPool + 80) (AccountView.keyPtr venue)) ||
+      (← pubkeyEq (AccountView.dataPtr ammPool + 112) (AccountView.keyPtr venue))) Err.invalidArgument
+  let supply ← AccountView.readDataU64 pool SZRLean.AccountLayout.Pool.supplyOffset.toUInt64
+  let feeCount ← AccountView.readDataU8 pool SZRLean.AccountLayout.Pool.feeCountOffset.toUInt64
+  let tokenCount ← AccountView.readDataU8 pool SZRLean.AccountLayout.Pool.tokenCountOffset.toUInt64
+  let now ← SZRLean.FeeAccounting.timestamp
+  SZRLean.FeeAccounting.releaseAll pool feeCount.toUInt64 now supply
+  syncInnerPoolsLoop pool innerAt 0 tokenCount.toUInt64 tokenCount.toUInt64 now supply programId
+
+/-- The stake pool must be the one this venue's record hands its fees to. -/
+@[noinline] private def checkStakePool (programId : Ptr) : SolanaM Unit := do
+  let stakePool ← acct 7
+  let venueRecord ← acct 6
+  checkProgramOwned stakePool programId
+  checkWritable stakePool
+  SolanaM.require ((← AccountView.dataLen stakePool) == SZRLean.AccountLayout.StakePool.size.toUInt64 &&
+    (← AccountView.readDataU8 venueRecord SZRLean.AccountLayout.Venue.stakedOffset.toUInt64) == 1)
+    Err.invalidAccountData
+  SolanaM.require (← pubkeyEq (AccountView.dataPtr venueRecord +
+    SZRLean.AccountLayout.Venue.adapterOffset.toUInt64) (AccountView.keyPtr stakePool))
+    Err.invalidAccountData
+  SolanaM.require (← pubkeyEq (AccountView.dataPtr stakePool +
+    SZRLean.AccountLayout.StakePool.ammPoolOffset.toUInt64) (AccountView.keyPtr (← acct 8)))
+    Err.invalidAccountData
+
+/-- Book the venue's fees in slot `index` earned since the last harvest. -/
+@[noinline] private def harvestSlot (stakePool pool holder : AccountView) (index balance : UInt64) :
+    SolanaM Unit := do
+  let earned ← SZRLean.TransferHook.settleHolder pool holder index balance
+  let reservedOffset := SZRLean.AccountLayout.StakePool.reservedOffset.toUInt64 + index * 8
+  let reserved ← AccountView.readDataU64 stakePool reservedOffset
+  SolanaM.require (earned >= reserved) Err.invalidAccountData
+  let fresh := earned - reserved
+  if fresh > 0 then
+    let liquidity ← AccountView.readDataU64 stakePool
+      SZRLean.AccountLayout.StakePool.liquidityOffset.toUInt64
+    if liquidity == 0 then do
+      -- Nothing staked: the protocol takes it, as with a venue whose adapter is revoked.
+      AccountView.writeDataU64 holder
+        (SZRLean.AccountLayout.Holder.earnedOffset index.toNat).toUInt64 reserved
+      let owedOffset := (SZRLean.AccountLayout.Pool.holderFeesOwedOffset index.toNat).toUInt64
+      let owed ← AccountView.readDataU64 pool owedOffset
+      SolanaM.require (fresh <= owed) Err.invalidAccountData
+      AccountView.writeDataU64 pool owedOffset (owed - fresh)
+      let protocolOffset := (SZRLean.AccountLayout.Pool.protocolOwedOffset index.toNat).toUInt64
+      AccountView.writeDataU64 pool protocolOffset
+        (← checkedAdd64 (← AccountView.readDataU64 pool protocolOffset) fresh)
+      emitTokenEvent eventSentToProtocol (AccountView.keyPtr pool) (AccountView.keyPtr (← acct 4))
+        (AccountView.dataPtr pool + (SZRLean.AccountLayout.Pool.tokenMintOffset index.toNat).toUInt64)
+        (AccountView.dataPtr (← acct 1) + SZRLean.AccountLayout.Global.protocolOffset.toUInt64)
+        fresh index
+    else do
+      let delta ← stackAlloc 32
+      SZRLean.U256.mulQ128DivInto fresh liquidity delta
+      let acc := AccountView.dataPtr stakePool +
+        (SZRLean.AccountLayout.StakePool.accOffset.toUInt64 + index * 32)
+      SZRLean.U256.addInto acc delta acc
+      AccountView.writeDataU64 stakePool reservedOffset earned
+
+private def harvestLoop (stakePool pool holder : AccountView) (index count balance fuel : UInt64) :
+    SolanaM Unit := do
+  if h : fuel = 0 then return ()
+  if index >= count then return ()
+  harvestSlot stakePool pool holder index balance
+  harvestLoop stakePool pool holder (index + 1) count balance (fuel - 1)
+termination_by fuel.toNat
+decreasing_by
+  have h1 : (1 : UInt64).toNat = 1 := rfl
+  have hpos : 0 < fuel.toNat := by
+    have hne : fuel.toNat ≠ 0 := fun hz => h (UInt64.toNat_inj.mp (by rw [hz]; rfl))
+    omega
+  change (fuel - 1).toNat < fuel.toNat
+  rw [UInt64.toNat_sub_of_le, h1]
+  · omega
+  · exact UInt64.le_iff_toNat_le.mpr (by rw [h1]; omega)
+
+/-- Settle a staker's every fee slot at `liquidity`; returns the sum of what it is owed. -/
+private def settleStakerLoop (stakePool staker : AccountView) (index count liquidity total fuel : UInt64) :
+    SolanaM UInt64 := do
+  if h : fuel = 0 then return total
+  if index >= count then return total
+  let owed ← SZRLean.TransferHook.settleHolder stakePool staker index liquidity
+  settleStakerLoop stakePool staker (index + 1) count liquidity (total ||| owed) (fuel - 1)
+termination_by fuel.toNat
+decreasing_by
+  have h1 : (1 : UInt64).toNat = 1 := rfl
+  have hpos : 0 < fuel.toNat := by
+    have hne : fuel.toNat ≠ 0 := fun hz => h (UInt64.toNat_inj.mp (by rw [hz]; rfl))
+    omega
+  change (fuel - 1).toNat < fuel.toNat
+  rw [UInt64.toNat_sub_of_le, h1]
+  · omega
+  · exact UInt64.le_iff_toNat_le.mpr (by rw [h1]; omega)
+
+@[noinline] private def harvestAll : SolanaM Unit := do
+  let pool ← acct 2
+  let feeCount ← AccountView.readDataU8 pool SZRLean.AccountLayout.Pool.feeCountOffset.toUInt64
+  harvestLoop (← acct 7) pool (← acct 5) 0 feeCount.toUInt64
+    (← AccountView.readDataU64 (← acct 4) 64) 16
+
+/-- Opcode 25: the venue's adapter hands its fees to the stakers of its LeanAMM pool, for good.
+Data `[25, bump, rent_top_up:u64]`; account 9 is the System Program, inner Pools from 10. -/
+private def initStaking
+    (adapterKey : AccountView) (n : UInt64) (ixPtr : Ptr) (ixLen : UInt64)
+    (programId : Ptr) : SolanaM Unit := do
+  SolanaM.require (ixLen == 10) Err.invalidInstructionData
+  SolanaM.require (n >= 10) Err.notEnoughAccountKeys
+  checkStakeHead 10 n true programId
+  SolanaM.require (← AccountView.isSigner adapterKey) Err.missingRequiredSignature
+  let venue ← acct 4
+  let venueRecord ← acct 6
+  let stakePool ← acct 7
+  let systemProgram ← acct 9
+  checkWritable venueRecord
+  SolanaM.require ((← AccountView.readDataU8 venueRecord
+    SZRLean.AccountLayout.Venue.stakedOffset.toUInt64) == 0) Err.accountAlreadyInitialized
+  SolanaM.require (← pubkeyEq (AccountView.dataPtr venueRecord +
+    SZRLean.AccountLayout.Venue.adapterOffset.toUInt64) (AccountView.keyPtr adapterKey))
+    Err.invalidArgument
+  CPI.checkSystemProg systemProgram
+  checkWritable stakePool
+  SolanaM.require ((← AccountView.dataLen stakePool) == 0) Err.accountAlreadyInitialized
+  let bump ← loadU8 ixPtr 1
+  checkProgramAddress stakePool tagStakePool (AccountView.keyPtr venue) bump programId
+  let topUp ← loadU64 ixPtr 2
+  if topUp > 0 then
+    checkWritable adapterKey
+    CPI.systemTransfer systemProgram adapterKey stakePool topUp
+  CPI.systemAllocateSigned systemProgram stakePool SZRLean.AccountLayout.StakePool.size.toUInt64
+    tagStakePool (AccountView.keyPtr venue) bump
+  CPI.systemAssignSigned systemProgram stakePool programId tagStakePool (AccountView.keyPtr venue) bump
+  CPI.zeroWords (AccountView.dataPtr stakePool) 0 (SZRLean.AccountLayout.StakePool.size.toUInt64 >>> 3)
+  AccountView.writeDataU8 stakePool SZRLean.AccountLayout.StakePool.versionOffset.toUInt64
+    SZRLean.AccountLayout.version
+  AccountView.writeDataU8 stakePool SZRLean.AccountLayout.StakePool.bumpOffset.toUInt64 bump
+  pubkeyCopy (AccountView.dataPtr stakePool + SZRLean.AccountLayout.StakePool.poolKeyOffset.toUInt64)
+    (AccountView.keyPtr (← acct 2))
+  pubkeyCopy (AccountView.dataPtr stakePool + SZRLean.AccountLayout.StakePool.venueKeyOffset.toUInt64)
+    (AccountView.keyPtr venue)
+  pubkeyCopy (AccountView.dataPtr stakePool + SZRLean.AccountLayout.StakePool.ammPoolOffset.toUInt64)
+    (AccountView.keyPtr (← acct 8))
+  -- The adapter can no longer collect: its key is replaced by the stake pool's, which never signs.
+  pubkeyCopy (AccountView.dataPtr venueRecord + SZRLean.AccountLayout.Venue.adapterOffset.toUInt64)
+    (AccountView.keyPtr stakePool)
+  AccountView.writeDataU8 venueRecord SZRLean.AccountLayout.Venue.stakedOffset.toUInt64 1
+  -- Fees the venue earned before staking opened go to the protocol.
+  harvestAll
+
+/-- A LeanAMM position of this stake pool's AMM pool for `nftMint`; returns its liquidity. -/
+@[noinline] private def positionLiquidity (position nftMint : AccountView) : SolanaM UInt64 := do
+  requireLeanAmmOwned position 320 leanAmmPositionMagic
+  SolanaM.require (← pubkeyEq (AccountView.dataPtr position + 8) (AccountView.keyPtr (← acct 8)))
+    Err.invalidArgument
+  SolanaM.require (← pubkeyEq (AccountView.dataPtr position + 40) (AccountView.keyPtr nftMint))
+    Err.invalidArgument
+  -- Unlocked + locked for ever + vesting: only the NFT holder can change the sum.
+  return ← checkedAdd64 (← AccountView.readDataU64 position 72)
+    (← checkedAdd64 (← AccountView.readDataU64 position 80) (← AccountView.readDataU64 position 88))
+
+/-- Stake/unstake accounts 9–15: System Program, position, NFT mint, the staker's NFT account (w),
+the stake pool's NFT account (w), Staker record (w), SPL Token; inner Pools from 16. -/
+@[noinline] private def checkCustody (programId : Ptr) : SolanaM Unit := do
+  let nftMint ← acct 11
+  let custody ← acct 13
+  let tokenProgram ← acct 15
+  CPI.checkTokenOr2022Prog tokenProgram
+  SolanaM.require (← pubkeyEq (AccountView.ownerPtr nftMint) (AccountView.keyPtr tokenProgram))
+    Err.illegalOwner
+  SolanaM.require (← pubkeyEq (AccountView.ownerPtr custody) (AccountView.keyPtr tokenProgram))
+    Err.illegalOwner
+  SolanaM.require ((← AccountView.dataLen custody) >= 165) Err.accountDataTooSmall
+  SolanaM.require (← pubkeyEq (AccountView.dataPtr custody) (AccountView.keyPtr nftMint))
+    Err.invalidAccountData
+  SolanaM.require (← pubkeyEq (AccountView.dataPtr custody + 32) (AccountView.keyPtr (← acct 7)))
+    Err.invalidAccountData
+  let _ := programId
+
+/-- An existing Staker record of this stake pool and position. -/
+@[noinline] private def checkStaker (staker position : AccountView) (programId : Ptr) : SolanaM Unit := do
+  checkProgramOwned staker programId
+  checkWritable staker
+  SolanaM.require ((← AccountView.dataLen staker) == SZRLean.AccountLayout.Staker.size.toUInt64)
+    Err.invalidAccountData
+  SolanaM.require (← pubkeyEq (AccountView.dataPtr staker +
+    SZRLean.AccountLayout.Holder.poolKeyOffset.toUInt64) (AccountView.keyPtr (← acct 7)))
+    Err.invalidAccountData
+  SolanaM.require (← pubkeyEq (AccountView.dataPtr staker +
+    SZRLean.AccountLayout.Staker.positionOffset.toUInt64) (AccountView.keyPtr position))
+    Err.invalidAccountData
+
+/-- Move a Staker record's unclaimed fees (account 14) to protocol debt, slot by slot. -/
+@[noinline] private def forfeitSlot (index : UInt64) : SolanaM Unit := do
+  let pool ← acct 2
+  let holder ← acct 5
+  let stakePool ← acct 7
+  let staker ← acct 14
+  let earnedOffset := (SZRLean.AccountLayout.Holder.earnedOffset index.toNat).toUInt64
+  let amount ← AccountView.readDataU64 staker earnedOffset
+  if amount > 0 then
+    AccountView.writeDataU64 staker earnedOffset 0
+    let earned ← AccountView.readDataU64 holder earnedOffset
+    let reservedOffset := SZRLean.AccountLayout.StakePool.reservedOffset.toUInt64 + index * 8
+    let reserved ← AccountView.readDataU64 stakePool reservedOffset
+    let owedOffset := (SZRLean.AccountLayout.Pool.holderFeesOwedOffset index.toNat).toUInt64
+    let owed ← AccountView.readDataU64 pool owedOffset
+    SolanaM.require (amount <= reserved && reserved <= earned && amount <= owed) Err.invalidAccountData
+    AccountView.writeDataU64 holder earnedOffset (earned - amount)
+    AccountView.writeDataU64 stakePool reservedOffset (reserved - amount)
+    AccountView.writeDataU64 pool owedOffset (owed - amount)
+    let protocolOffset := (SZRLean.AccountLayout.Pool.protocolOwedOffset index.toNat).toUInt64
+    AccountView.writeDataU64 pool protocolOffset
+      (← checkedAdd64 (← AccountView.readDataU64 pool protocolOffset) amount)
+
+private def forfeitLoop (index count fuel : UInt64) : SolanaM Unit := do
+  if h : fuel = 0 then return ()
+  if index >= count then return ()
+  forfeitSlot index
+  forfeitLoop (index + 1) count (fuel - 1)
+termination_by fuel.toNat
+decreasing_by
+  have h1 : (1 : UInt64).toNat = 1 := rfl
+  have hpos : 0 < fuel.toNat := by
+    have hne : fuel.toNat ≠ 0 := fun hz => h (UInt64.toNat_inj.mp (by rw [hz]; rfl))
+    omega
+  change (fuel - 1).toNat < fuel.toNat
+  rw [UInt64.toNat_sub_of_le, h1]
+  · omega
+  · exact UInt64.le_iff_toNat_le.mpr (by rw [h1]; omega)
+
+/-- Opcode 26: stake a position NFT. Data `[26, staker_bump, rent_top_up:u64]`. -/
+private def stakePosition
+    (signer : AccountView) (n : UInt64) (ixPtr : Ptr) (ixLen : UInt64)
+    (programId : Ptr) : SolanaM Unit := do
+  SolanaM.require (ixLen == 10) Err.invalidInstructionData
+  SolanaM.require (n >= 16) Err.notEnoughAccountKeys
+  SolanaM.require (← AccountView.isSigner signer) Err.missingRequiredSignature
+  checkStakeHead 16 n true programId
+  checkStakePool programId
+  checkCustody programId
+  let stakePool ← acct 7
+  let systemProgram ← acct 9
+  let position ← acct 10
+  let nftMint ← acct 11
+  let staker ← acct 14
+  let liquidity ← positionLiquidity position nftMint
+  SolanaM.require (liquidity > 0) Err.invalidArgument
+  harvestAll
+  let feeCount := (← AccountView.readDataU8 (← acct 2)
+    SZRLean.AccountLayout.Pool.feeCountOffset.toUInt64).toUInt64
+  if (← AccountView.dataLen staker) == 0 then do
+    CPI.checkSystemProg systemProgram
+    checkWritable staker
+    let bump ← loadU8 ixPtr 1
+    checkProgramAddress staker tagStaker (AccountView.keyPtr position) bump programId
+    let topUp ← loadU64 ixPtr 2
+    if topUp > 0 then
+      checkWritable signer
+      CPI.systemTransfer systemProgram signer staker topUp
+    CPI.systemAllocateSigned systemProgram staker SZRLean.AccountLayout.Staker.size.toUInt64
+      tagStaker (AccountView.keyPtr position) bump
+    CPI.systemAssignSigned systemProgram staker programId tagStaker (AccountView.keyPtr position) bump
+    CPI.zeroWords (AccountView.dataPtr staker) 0 (SZRLean.AccountLayout.Staker.size.toUInt64 >>> 3)
+    AccountView.writeDataU8 staker SZRLean.AccountLayout.Holder.versionOffset.toUInt64
+      SZRLean.AccountLayout.version
+    AccountView.writeDataU8 staker SZRLean.AccountLayout.Holder.feeCountOffset.toUInt64
+      feeCount.toUInt8
+    AccountView.writeDataU8 staker SZRLean.AccountLayout.Holder.bumpOffset.toUInt64 bump
+    pubkeyCopy (AccountView.dataPtr staker + SZRLean.AccountLayout.Holder.poolKeyOffset.toUInt64)
+      (AccountView.keyPtr stakePool)
+    pubkeyCopy (AccountView.dataPtr staker + SZRLean.AccountLayout.Staker.positionOffset.toUInt64)
+      (AccountView.keyPtr position)
+    pubkeyCopy (AccountView.dataPtr staker + SZRLean.AccountLayout.Staker.nftMintOffset.toUInt64)
+      (AccountView.keyPtr nftMint)
+  else
+    checkStaker staker position programId
+  SolanaM.require ((← AccountView.readDataU64 staker
+    SZRLean.AccountLayout.Staker.liquidityOffset.toUInt64) == 0) Err.accountAlreadyInitialized
+  -- Checkpoints to now. A new holder of the NFT takes the record over; what the previous
+  -- owner left unclaimed goes to the protocol.
+  let _ ← settleStakerLoop stakePool staker 0 feeCount 0 0 16
+  let ownerPtr := AccountView.dataPtr staker + SZRLean.AccountLayout.Staker.ownerOffset.toUInt64
+  if !(← pubkeyEq ownerPtr (AccountView.keyPtr signer)) then
+    forfeitLoop 0 feeCount 16
+    pubkeyCopy ownerPtr (AccountView.keyPtr signer)
+  AccountView.writeDataU64 staker SZRLean.AccountLayout.Staker.liquidityOffset.toUInt64 liquidity
+  let totalOffset := SZRLean.AccountLayout.StakePool.liquidityOffset.toUInt64
+  AccountView.writeDataU64 stakePool totalOffset
+    (← checkedAdd64 (← AccountView.readDataU64 stakePool totalOffset) liquidity)
+  CPI.tokenTransferChecked (← acct 15) (← acct 12) nftMint (← acct 13) signer 1 0
+
+/-- Opcode 27: unstake; the NFT goes to account 12. Data `[27]`. -/
+private def unstakePosition
+    (signer : AccountView) (n : UInt64) (_ixPtr : Ptr) (ixLen : UInt64)
+    (programId : Ptr) : SolanaM Unit := do
+  SolanaM.require (ixLen == 1) Err.invalidInstructionData
+  SolanaM.require (n >= 16) Err.notEnoughAccountKeys
+  SolanaM.require (← AccountView.isSigner signer) Err.missingRequiredSignature
+  checkStakeHead 16 n false programId
+  checkStakePool programId
+  checkCustody programId
+  let stakePool ← acct 7
+  let position ← acct 10
+  let nftMint ← acct 11
+  let staker ← acct 14
+  checkStaker staker position programId
+  SolanaM.require (← pubkeyEq (AccountView.dataPtr staker +
+    SZRLean.AccountLayout.Staker.nftMintOffset.toUInt64) (AccountView.keyPtr nftMint))
+    Err.invalidAccountData
+  SolanaM.require (← pubkeyEq (AccountView.dataPtr staker +
+    SZRLean.AccountLayout.Staker.ownerOffset.toUInt64) (AccountView.keyPtr signer))
+    Err.missingRequiredSignature
+  let liquidity ← AccountView.readDataU64 staker SZRLean.AccountLayout.Staker.liquidityOffset.toUInt64
+  SolanaM.require (liquidity > 0) Err.uninitializedAccount
+  harvestAll
+  let feeCount := (← AccountView.readDataU8 (← acct 2)
+    SZRLean.AccountLayout.Pool.feeCountOffset.toUInt64).toUInt64
+  let _ ← settleStakerLoop stakePool staker 0 feeCount liquidity 0 16
+  AccountView.writeDataU64 staker SZRLean.AccountLayout.Staker.liquidityOffset.toUInt64 0
+  let totalOffset := SZRLean.AccountLayout.StakePool.liquidityOffset.toUInt64
+  let total ← AccountView.readDataU64 stakePool totalOffset
+  SolanaM.require (liquidity <= total) Err.invalidAccountData
+  AccountView.writeDataU64 stakePool totalOffset (total - liquidity)
+  SolanaM.require (!(← pubkeyEq (AccountView.keyPtr (← acct 12)) (AccountView.keyPtr (← acct 13))))
+    Err.invalidArgument
+  CPI.tokenTransferCheckedSigned (← acct 15) (← acct 13) nftMint (← acct 12) stakePool 1 0
+    tagStakePool (AccountView.keyPtr (← acct 4))
+    (← AccountView.readDataU8 stakePool SZRLean.AccountLayout.StakePool.bumpOffset.toUInt64)
+
+/-- Pay `amount` of fee slot `index` from Global custody (accounts 11–15: mint, vault (w),
+destination (w), token program, Asset record (w)). Hooked fee mints are refused. -/
+@[noinline] private def payStakerFees (index amount : UInt64) (programId : Ptr) : SolanaM Unit := do
+  let global ← acct 1
+  let pool ← acct 2
+  let mint ← acct 11
+  let vault ← acct 12
+  let destination ← acct 13
+  let tokenProgram ← acct 14
+  let asset ← acct 15
+  let config := AccountView.dataPtr pool + (SZRLean.AccountLayout.Pool.tokenMintOffset index.toNat).toUInt64
+  SolanaM.require (← pubkeyEq (AccountView.keyPtr mint) config) Err.invalidAccountData
+  SolanaM.require (← pubkeyEq (AccountView.keyPtr tokenProgram) (config + 32)) Err.incorrectProgramId
+  SolanaM.require (← pubkeyEq (AccountView.keyPtr vault) (config + 64)) Err.invalidAccountData
+  CPI.checkTokenOr2022Prog tokenProgram
+  SolanaM.require (← pubkeyEq (AccountView.ownerPtr mint) (AccountView.keyPtr tokenProgram))
+    Err.illegalOwner
+  SolanaM.require (← pubkeyEq (AccountView.ownerPtr vault) (AccountView.keyPtr tokenProgram))
+    Err.illegalOwner
+  -- ponytail: nested-share fee slots need the share hook bundle; add it when such a pool is staked.
+  SolanaM.require (!(← checkPoolMintExtensions mint tokenProgram programId)) Err.invalidArgument
+  SolanaM.require ((← AccountView.dataLen vault) >= 165) Err.accountDataTooSmall
+  SolanaM.require (← pubkeyEq (AccountView.dataPtr vault + 32) (AccountView.keyPtr global))
+    Err.invalidAccountData
+  let _ ← validateAssetRecord asset mint vault tokenProgram programId
+  checkWritable asset
+  SolanaM.require ((← AccountView.dataLen destination) >= 165) Err.accountDataTooSmall
+  SolanaM.require (← pubkeyEq (AccountView.dataPtr destination + 32) (AccountView.keyPtr (← acct 0)))
+    Err.invalidAccountData
+  let owedOffset := (SZRLean.AccountLayout.Pool.holderFeesOwedOffset index.toNat).toUInt64
+  let owed ← AccountView.readDataU64 pool owedOffset
+  SolanaM.require (amount <= owed) Err.invalidAccountData
+  AccountView.writeDataU64 pool owedOffset (owed - amount)
+  transferFromGlobal tokenProgram vault mint destination global amount (← rawLoadU8 (config + 104))
+  subtractAssetLiability asset amount
+  requireAssetCovered vault (← AccountView.readDataU64 asset
+    SZRLean.AccountLayout.Asset.liabilityOffset.toUInt64)
+  emitTokenEvent eventCollected (AccountView.keyPtr pool) (AccountView.keyPtr (← acct 0))
+    (AccountView.keyPtr mint) (AccountView.keyPtr destination) amount 0
+
+/-- Opcode 28: claim a staker's fees in one slot. Data `[28, index]`. Accounts 9 position,
+10 Staker record (w), 11–15 as `payStakerFees`; inner Pools from 16. -/
+private def claimStakerFees
+    (signer : AccountView) (n : UInt64) (ixPtr : Ptr) (ixLen : UInt64)
+    (programId : Ptr) : SolanaM Unit := do
+  SolanaM.require (ixLen == 2) Err.invalidInstructionData
+  SolanaM.require (n >= 16) Err.notEnoughAccountKeys
+  SolanaM.require (← AccountView.isSigner signer) Err.missingRequiredSignature
+  checkStakeHead 16 n false programId
+  checkStakePool programId
+  let pool ← acct 2
+  let holder ← acct 5
+  let stakePool ← acct 7
+  let staker ← acct 10
+  checkStaker staker (← acct 9) programId
+  SolanaM.require (← pubkeyEq (AccountView.dataPtr staker +
+    SZRLean.AccountLayout.Staker.ownerOffset.toUInt64) (AccountView.keyPtr signer))
+    Err.missingRequiredSignature
+  let index := (← loadU8 ixPtr 1).toUInt64
+  SolanaM.require (index < (← AccountView.readDataU8 pool
+    SZRLean.AccountLayout.Pool.feeCountOffset.toUInt64).toUInt64) Err.invalidArgument
+  harvestSlot stakePool pool holder index (← AccountView.readDataU64 (← acct 4) 64)
+  let amount ← SZRLean.TransferHook.settleHolder stakePool staker index
+    (← AccountView.readDataU64 staker SZRLean.AccountLayout.Staker.liquidityOffset.toUInt64)
+  if amount > 0 then
+    AccountView.writeDataU64 staker (SZRLean.AccountLayout.Holder.earnedOffset index.toNat).toUInt64 0
+    let venueEarned := (SZRLean.AccountLayout.Holder.earnedOffset index.toNat).toUInt64
+    let reservedOffset := SZRLean.AccountLayout.StakePool.reservedOffset.toUInt64 + index * 8
+    let earned ← AccountView.readDataU64 holder venueEarned
+    let reserved ← AccountView.readDataU64 stakePool reservedOffset
+    SolanaM.require (amount <= reserved && reserved <= earned) Err.invalidAccountData
+    AccountView.writeDataU64 holder venueEarned (earned - amount)
+    AccountView.writeDataU64 stakePool reservedOffset (reserved - amount)
+    payStakerFees index amount programId
 
 def entrypoint (input : Ptr) : SolanaM Unit := do
   let (n, first, instruction, programId) ← Input.parseIxOnly input
@@ -4878,10 +5101,6 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
     setAdapter first n instruction.ptr instruction.len programId
   else if opcode == opSetHookApproved then
     setHookApproved first n instruction.ptr instruction.len programId
-  else if opcode == opBeginGuard then
-    beginGuard first n instruction.ptr instruction.len programId
-  else if opcode == opInitializeVenueGuard then
-    initializeVenueGuard first n instruction.ptr instruction.len programId
   else if opcode == opRegisterVenue then
     registerVenue first n instruction.ptr instruction.len programId
   else if opcode == opSetVenueAdapter then
@@ -4918,6 +5137,14 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
     cancelManagerNomination first n instruction.ptr instruction.len programId
   else if opcode == opAcceptManager then
     acceptManager first n instruction.ptr instruction.len programId
+  else if opcode == opInitStaking then
+    initStaking first n instruction.ptr instruction.len programId
+  else if opcode == opStake then
+    stakePosition first n instruction.ptr instruction.len programId
+  else if opcode == opUnstake then
+    unstakePosition first n instruction.ptr instruction.len programId
+  else if opcode == opClaimStaked then
+    claimStakerFees first n instruction.ptr instruction.len programId
   else
     SolanaM.require false Err.invalidInstructionData
 
