@@ -1,89 +1,98 @@
 # SZRLean
 
-Lean 4 / LeanSVM port of the SZR `IndexPools` singleton for Solana.
+A Lean 4 port of the SZR `IndexPools` singleton (`IndexPools`, `IndexPoolsAux`, `IndexPoolsState`,
+`IndexShare`) for Solana. The program is written in Lean and compiled straight to an sBPF Solana
+program by [LeanSVM](https://github.com/aeyakovenko/lean-svm), Anatoly Yakovenko's native Lean →
+sBPF compiler (no LLVM, no heap).
 
-The goal is a Solana port of the current `IndexPools` singleton, with per-pool custody,
-claimable fee ownership, nested pools, venue accounting, and Token-2022 transfer-hook shares.
-The repository contains a Lean reference model, a Token-2022 transfer-hook handler, and
-on-chain singleton/pool initialization with start, per-token-account fee registration, pro-rata
-add/remove liquidity, holder/protocol fee payouts, donations, deferred exits, single-step swaps, and
-a bounded multi-step swap path. Add liquidity, remove liquidity, single swaps, and routed swaps are all
-part of the implemented pool lifecycle. Pool creation records depth-one inner-pool fee mappings and their
-count. The hook, pool start, liquidity, and fee-claim handlers synchronize inner pools, advance
-per-edge fee checkpoints, and reclassify accrued obligations before payout. The Lean project and
-LeanSVM sBPF build both succeed. Start, add-liquidity, and immediate remove-liquidity now forward
-nested share holder, venue, guard, Instructions sysvar, validation, and hook-program accounts
-through Token-2022 CPIs. These
-holder records must exist for both endpoints, including the Global custody account. Single-step
-swaps, nested-share fee claims, donations, and protocol payouts also forward hook accounts.
-Deferred exits are limited to ordinary mints and accumulate in a wallet-and-mint PDA across pools.
-Multi-step routes pass one hook bundle per distinct nested share mint and settle those transfers
-after netting. Adapter approval, venue registration, venue fee collection, and routing inactive
-venue fees to protocol are implemented. Start-pool validation now evaluates the EVM's rounded
-Solady `powDown` factors and `mulWad` accumulation, then compares the equivalent supply threshold
-with 256-bit cross-products. Venue transfers use a
-transaction guard session and per-pool,
-per-venue outstanding-share records. Swap pricing now uses a Solady 256-bit `lnWad`/`expWad`/
-`powWad` port; quotes are bit-exact against the EVM in the differential test. Approved
-pool-level callbacks now run around both single swaps and routes using adjacent top-level hook
-instructions, allowing hooks to make nested pool calls.
-Pool start, add/remove liquidity, each executed swap or route step, holder and venue fee claims,
-donations, protocol payouts, and venue-fee reclassification to protocol emit versioned
-`sol_log_data` records. Pool creation, adapter approvals, hook approvals, venue registration, and
-venue adapter changes also emit records.
-A Rust PDA helper covers the Global, Pool, authority, dead-share, holder, deferred, asset, venue,
-adapter, and transfer-hook validation addresses. The Rust client builds share mints with TransferHook, MetadataPointer, and TokenMetadata extensions.
-It decodes canonical share-mint name and symbol metadata, encodes opcode payloads, and assembles
-account metas for opcodes 0–24, including manager handoff, swap quotes, and venue guard instructions. The Rust client also resolves the
-expanded transfer-hook and route account bundles used by swaps, liquidity changes, claims, and
-donations.
+## Status
+
+All singleton functionality is ported and tested end to end on a local Solana runtime. It has not
+been audited, formally verified against the EVM proofs, or deployed to a cluster.
+
+What the program covers:
+
+- Pool creation and start, join and exit (with deferred payouts), exact-in and exact-out swaps,
+  and routes of up to 8 steps that net transfers per mint through shared custody.
+- Holder fees, the protocol cut, timed donations, the 70% outflow floor and the u64 share cap.
+- Depth-one nested pools: a pool can hold another pool's share, and inner fees pass through.
+- Pool hooks (before/after callbacks, including hooks that trade again), venues and adapters,
+  and the venue flash guard.
+- Shares are Token-2022 mints whose transfer hook is this same program.
+- All 14 EVM events, emitted with `sol_log_data`.
+
+Swap and start pricing match the EVM bit for bit in a differential test against `IndexMath.sol`.
+
+Largest measured costs (limits are 1.4M CU and 64 locked accounts):
+
+| Operation | CU | Accounts |
+| --- | ---: | ---: |
+| start, max nested pool | 961k | 59 |
+| start, 8 tokens | 914k | 43 |
+| route, 8 steps | 650k | 57 |
+| swap | 65k | 15 |
+
+Transactions wider than ~5 tokens or ~3 route steps must be sent as v0 transactions with an
+address lookup table.
+
+Still open: a proof that the Lean program refines the EVM model, a devnet deployment (including a
+Token-2022 transfer-hook token used alongside target venues), and an audit.
+
+## Layout
+
+- `SZRLean/Program.lean`: the entrypoint and every instruction handler.
+- `SZRLean/TransferHook.lean`: the share mint's Token-2022 transfer hook.
+- `SZRLean/BoundedIndexMath.lean`, `SoladyMath.lean`, `U256.lean`: pricing on 256-bit limbs.
+- `SZRLean/SingletonAccounting.lean`, `FeeAccounting.lean`, `OutflowAccounting.lean`: the
+  accounting model and its Lean proofs.
+- `SZRLean/AccountLayout.lean`, `Accounts.lean`, `InstructionSysvar.lean`: account layouts and
+  resolution.
+- `scripts/`: the build, LeanSVM preparation and EVM differential scripts.
+- `patches/`: the LeanSVM patches applied by `prepare-lean-svm.sh`.
+
+The Rust client and test harness (`client/`), the port notes (`docs/`) and the EVM differential
+harness (`evm-diff/`) are kept locally and are not in this repository.
 
 ## Toolchain
 
-- Lean 4: `leanprover/lean4:v4.36.0`
-- LeanSVM: pinned in `lakefile.toml`
-- `scripts/prepare-lean-svm.sh` adds LeanSVM's `sol_try_find_program_address` and `sol_log_data`
-  intrinsics with executable models, used for canonical PDA checks and structured state events.
-  Run it after `lake update` and before building.
-- Rust (for the client and the LiteSVM test harness) and Foundry (for the EVM differential).
+- Lean 4 `leanprover/lean4:v4.36.0`, with LeanSVM pinned in `lakefile.toml`.
+- `scripts/prepare-lean-svm.sh` adds the `sol_try_find_program_address` and `sol_log_data`
+  intrinsics to LeanSVM. Run it after `lake update` and before building.
+- Rust, for the client and tests, and Foundry, for the EVM differential.
 
 ## Build
 
 ```sh
 lake update
 ./scripts/prepare-lean-svm.sh
-lake build
-./scripts/build-so.sh                 # build/szr_index_pools.so
-cd client && cargo test --tests       # LiteSVM runtime tests against the .so
-cd .. && ./scripts/diff-math.sh 1 2 3 # swap quotes vs the EVM IndexMath.sol (needs ~/SZR, forge)
+./scripts/build-so.sh        # lake build, then LeanSVM → build/szr_index_pools.so
 ```
 
-The runtime suite, measured limits, operational requirements and fixed bugs are listed in
-[the port status](docs/solana-port.md#verification-status).
+## Test
 
-## PDA client helper
-
-The Rust helper in `client/` derives the Global, Pool, authority, holder, deferred, asset, venue, adapter,
-and TransferHook validation PDAs using the seed layouts checked by the Lean program. For example:
+The tests load the compiled `.so` into LiteSVM, the in-process Solana runtime that LeanSVM's own
+benchmarks use. They run against the real SPL Token, Token-2022 and Associated Token programs.
 
 ```sh
-cargo run --manifest-path client/Cargo.toml -- <PROGRAM_ID> pool <POOL_ID>
-cargo run --manifest-path client/Cargo.toml -- <PROGRAM_ID> authority <POOL_PDA>
-cargo run --manifest-path client/Cargo.toml -- <PROGRAM_ID> deferred <OWNER_PUBKEY> <MINT_PUBKEY>
+cd client && cargo test --release --tests   # full suite
+SEED=7 STEPS=2000 cargo test --release --test fuzz random   # one long randomized run
+cd .. && ./scripts/diff-math.sh 1 2 3        # pricing vs the EVM (needs ~/SZR and forge)
 ```
 
-It prints the address and bump. The library also derives associated token addresses when given the
-Associated Token Program ID and the selected Token Program ID.
+The suite covers the lifecycle, nested pools, routes, hooks, venues, limits and the EVM
+differential. It also includes two edge-case tests:
 
-`client::ix` provides payload encoders, and `client::instruction` assembles account metas for the
-singleton lifecycle, add/remove liquidity, swaps and routes, fee claims, donations, hook metadata,
-and venue administration. It also decodes swap and liquidity event logs with
-`parse_pool_event_log` or raw event bytes with `parse_pool_event_payload`. `create_share_mint`
-returns four ordered System Program and Token-2022
-instructions to allocate the mint and initialize its TransferHook, MetadataPointer, and 18-decimal
-mint extensions. Opcode 1 then initializes the share name and symbol through Token-2022. The caller
-still composes and signs the transaction; required accounts and ordering are documented in the
-instruction ABI.
-
-See [the Solana port status](docs/solana-port.md), [account layout](docs/account-layout.md), and
-[instruction ABI](docs/instruction-abi.md) for the parity checklist and current interface.
+- **Randomized sequences** (`fuzz::random_sequences_keep_invariants`).
+  - Runs long random mixes of every user operation over pools that share custody. The pools include
+    0- and 18-decimal tokens, 1%/99% weights and the minimum and maximum fees, and amounts lean
+    toward edge values.
+  - After every step it checks that:
+    - tokens are conserved;
+    - each vault exactly equals its booked liability;
+    - each swap pays exactly its quote;
+    - operations that must work, such as claims, succeed;
+    - the program never crashes.
+  - Seeds 1–300 at 500 steps pass.
+- **Account substitution** (`fuzz::account_substitution_is_refused`). Every account of 15 user
+  instructions is swapped for each of ~160 decoys, about 51k variants. All are refused except
+  positions that are free by design.
