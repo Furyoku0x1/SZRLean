@@ -1,0 +1,130 @@
+diff --git a/LeanSVM/Compiler/Lower.lean b/LeanSVM/Compiler/Lower.lean
+index 24bd7b1..ecd2712 100644
+--- a/LeanSVM/Compiler/Lower.lean
++++ b/LeanSVM/Compiler/Lower.lean
+@@ -543,6 +543,15 @@ private def tryLowerPrimitive (declName : Name) (vals : Array Val) : LowerM (Opt
+     let res ← freshVReg
+     emit (.syscall (some res) "sol_sha256" #[r0, r1, r2])
+     return some (.ctorVal 0 #[.reg res, .erased])
++  | ``LeanSVM.sysTryFindProgramAddress =>
++    let r0 ← valToReg (vals.getD 0 .erased)
++    let r1 ← valToReg (vals.getD 1 .erased)
++    let r2 ← valToReg (vals.getD 2 .erased)
++    let r3 ← valToReg (vals.getD 3 .erased)
++    let r4 ← valToReg (vals.getD 4 .erased)
++    let res ← freshVReg
++    emit (.syscall (some res) "sol_try_find_program_address" #[r0, r1, r2, r3, r4])
++    return some (.ctorVal 0 #[.reg res, .erased])
+   | ``LeanSVM.sysGetClock =>
+     let r0 ← valToReg (vals.getD 0 .erased)
+     let res ← freshVReg
+@@ -758,7 +767,8 @@ private partial def codeMayFail (env : Environment) (c : Code .pure)
+                 n == ``LeanSVM.rawStackAlloc || n == ``LeanSVM.sysLog ||
+                 n == ``LeanSVM.sysLog64 || n == ``LeanSVM.sysLogComputeUnits ||
+                 n == ``LeanSVM.sysMemcpy || n == ``LeanSVM.sysMemset ||
+-                n == ``LeanSVM.sysGetClock || n == ``LeanSVM.sysSha256 then
++                n == ``LeanSVM.sysGetClock || n == ``LeanSVM.sysSha256 ||
++                  n == ``LeanSVM.sysTryFindProgramAddress then
+           false
+         else if visited.contains n then
+           false
+@@ -841,7 +851,8 @@ private partial def containsSyscall (c : Code .pure) : Bool :=
+   | .let d k =>
+     let hit := match d.value with
+       | .const n _ _ _ =>
+-        n == ``LeanSVM.sysGetClock || n == ``LeanSVM.sysSha256 || n == ``LeanSVM.sysInvokeSignedC
++        n == ``LeanSVM.sysGetClock || n == ``LeanSVM.sysSha256 ||
++          n == ``LeanSVM.sysTryFindProgramAddress || n == ``LeanSVM.sysInvokeSignedC
+       | _ => false
+     hit || containsSyscall k
+   | .jp d k => containsSyscall d.value || containsSyscall k
+diff --git a/LeanSVM/Runtime.lean b/LeanSVM/Runtime.lean
+index 33111e8..f623e13 100644
+--- a/LeanSVM/Runtime.lean
++++ b/LeanSVM/Runtime.lean
+@@ -662,6 +662,74 @@ theorem SvmState.readBytes_writeBytes_same (s : SvmState) (addr : UInt64) (bs :
+     let digest := Sha256.hash msg
+     .ok 0 (s.writeBytes resultPtr digest)
+ 
++private def pdaModulus : Nat := 2 ^ 255 - 19
++
++private def pdaPowMod (base exponent modulus : Nat) : Nat :=
++  if h : exponent = 0 then 1
++  else
++    let half := pdaPowMod ((base * base) % modulus) (exponent / 2) modulus
++    if exponent % 2 == 0 then half else (base * half) % modulus
++termination_by exponent
++decreasing_by omega
++
++private def pdaBytesToNatLE : List UInt8 → Nat
++  | [] => 0
++  | byte :: tail => byte.toNat + 256 * pdaBytesToNatLE tail
++
++private def pdaIsEd25519Point (encoded : List UInt8) : Bool := Id.run do
++  if encoded.length != 32 then return false
++  let signByte := encoded.getLast!
++  let yBytes := encoded.dropLast ++ [signByte &&& 0x7f]
++  let y := pdaBytesToNatLE yBytes
++  let p := pdaModulus
++  if y >= p then return false
++  let d := p - ((121665 * pdaPowMod 121666 (p - 2) p) % p)
++  let ySquared := (y * y) % p
++  let numerator := (ySquared + p - 1) % p
++  let denominator := (d * ySquared + 1) % p
++  if denominator == 0 then return false
++  let xSquared := (numerator * pdaPowMod denominator (p - 2) p) % p
++  let isSquare := xSquared == 0 || pdaPowMod xSquared ((p - 1) / 2) p == 1
++  return isSquare && (xSquared != 0 || signByte.toNat < 128)
++
++private def pdaReadSeeds (s : SvmState) (descriptorPtr : UInt64) : Nat → Option (List (List UInt8))
++  | 0 => some []
++  | count + 1 =>
++    let ptr := s.readU64 descriptorPtr
++    let len := s.readU64 (descriptorPtr + 8)
++    if len > 32 || (len > 0 && ptr == 0) then none
++    else (pdaReadSeeds s (descriptorPtr + 16) count).map
++      (s.readBytes ptr len.toNat :: ·)
++
++private def pdaTryBump
++    (seeds programId : List UInt8) (addressPtr bumpPtr : UInt64)
++    (bump : Nat) (s : SvmState) : SvmStep UInt64 :=
++  let marker := "ProgramDerivedAddress".toList.map Char.toUInt8
++  let digest := Sha256.hash (seeds ++ [bump.toUInt8] ++ programId ++ marker)
++  if !pdaIsEd25519Point digest then
++    .ok 0 ((s.writeBytes addressPtr digest).writeU8 bumpPtr bump.toUInt8)
++  else if bump <= 1 then
++    .ok 1 s
++  else
++    pdaTryBump seeds programId addressPtr bumpPtr (bump - 1) s
++termination_by bump
++decreasing_by omega
++
++/-- Canonical PDA derivation model and `sol_try_find_program_address` syscall intrinsic. -/
++@[noinline] def sysTryFindProgramAddress
++    (seedsPtr seedCount programIdPtr addressPtr bumpPtr : UInt64) (s : SvmState) :
++    SvmStep UInt64 :=
++  if seedsPtr == 0 || programIdPtr == 0 || addressPtr == 0 || bumpPtr == 0 ||
++      seedCount == 0 || seedCount > 15 then
++    .ok 1 s
++  else
++    match pdaReadSeeds s seedsPtr seedCount.toNat with
++    | none => .ok 1 s
++    | some seedLists =>
++      let seeds := seedLists.flatten
++      let programId := s.readBytes programIdPtr 32
++      pdaTryBump seeds programId addressPtr bumpPtr 255 s
++
+ /-- **THEOREM (`sysSha256_spec` — Null-Safety, Exact 32-Byte FIPS 180-4 Digest & Frame)**:
+     1. Null `resultPtr = 0` returns `.ok 1 s` without mutating memory.
+     2. For valid non-wrapping `resultPtr` and `valsLen ≤ 20000`, `sysSha256` returns `.ok 0 s'`
+@@ -944,6 +1012,10 @@ theorem sysInvokeSignedC_system_allocate_and_assign :
+ @[inline] def memcpy (dst src len : UInt64) : SolanaM Unit := sysMemcpy dst src len
+ @[inline] def memset (dst val len : UInt64) : SolanaM Unit := sysMemset dst val len
+ @[inline] def sha256 (valsPtr valsLen resultPtr : UInt64) : SolanaM UInt64 := sysSha256 valsPtr valsLen resultPtr
++
++@[inline] def tryFindProgramAddress
++    (seedsPtr seedCount programIdPtr addressPtr bumpPtr : UInt64) : SolanaM UInt64 :=
++  sysTryFindProgramAddress seedsPtr seedCount programIdPtr addressPtr bumpPtr
+ @[inline] def getClock (outPtr : UInt64) : SolanaM UInt64 := sysGetClock outPtr
+ 
+ end LeanSVM

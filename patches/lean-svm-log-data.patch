@@ -1,0 +1,87 @@
+diff --git a/LeanSVM/Compiler/Lower.lean b/LeanSVM/Compiler/Lower.lean
+index ecd2712..2933cc7 100644
+--- a/LeanSVM/Compiler/Lower.lean
++++ b/LeanSVM/Compiler/Lower.lean
+@@ -514,6 +514,11 @@ private def tryLowerPrimitive (declName : Name) (vals : Array Val) : LowerM (Opt
+     let r4 ← valToReg (vals.getD 4 .erased)
+     emit (.syscall none "sol_log_64_" #[r0, r1, r2, r3, r4])
+     return some (.ctorVal 0 #[.erased, .erased])
++  | ``LeanSVM.sysLogData =>
++    let r0 ← valToReg (vals.getD 0 .erased)
++    let r1 ← valToReg (vals.getD 1 .erased)
++    emit (.syscall none "sol_log_data" #[r0, r1])
++    return some (.ctorVal 0 #[.erased, .erased])
+   | ``LeanSVM.sysLogComputeUnits =>
+     emit (.syscall none "sol_log_compute_units_" #[])
+     return some (.ctorVal 0 #[.erased, .erased])
+@@ -765,7 +770,7 @@ private partial def codeMayFail (env : Environment) (c : Code .pure)
+                 n == ``LeanSVM.rawStoreU8 || n == ``LeanSVM.rawStoreU16 ||
+                 n == ``LeanSVM.rawStoreU32 || n == ``LeanSVM.rawStoreU64 ||
+                 n == ``LeanSVM.rawStackAlloc || n == ``LeanSVM.sysLog ||
+-                n == ``LeanSVM.sysLog64 || n == ``LeanSVM.sysLogComputeUnits ||
++                n == ``LeanSVM.sysLog64 || n == ``LeanSVM.sysLogData || n == ``LeanSVM.sysLogComputeUnits ||
+                 n == ``LeanSVM.sysMemcpy || n == ``LeanSVM.sysMemset ||
+                 n == ``LeanSVM.sysGetClock || n == ``LeanSVM.sysSha256 ||
+                   n == ``LeanSVM.sysTryFindProgramAddress then
+@@ -851,7 +856,7 @@ private partial def containsSyscall (c : Code .pure) : Bool :=
+   | .let d k =>
+     let hit := match d.value with
+       | .const n _ _ _ =>
+-        n == ``LeanSVM.sysGetClock || n == ``LeanSVM.sysSha256 ||
++        n == ``LeanSVM.sysGetClock || n == ``LeanSVM.sysSha256 || n == ``LeanSVM.sysLogData ||
+           n == ``LeanSVM.sysTryFindProgramAddress || n == ``LeanSVM.sysInvokeSignedC
+       | _ => false
+     hit || containsSyscall k
+diff --git a/LeanSVM/Runtime.lean b/LeanSVM/Runtime.lean
+index f623e13..5c5ca8e 100644
+--- a/LeanSVM/Runtime.lean
++++ b/LeanSVM/Runtime.lean
+@@ -495,6 +495,40 @@ end SolanaM
+ @[noinline] def sysLog64 (a b c d e : UInt64) (s : SvmState) : SvmStep Unit :=
+   .ok () { s with logs := s.logs ++ [s!"{a} {b} {c} {d} {e}"] }
+ 
++/-- Emit `fieldCount` serialized `SolBytes` descriptors via `sol_log_data`.
++    Each descriptor is two little-endian u64 values: data pointer and byte length. -/
++private def base64Alphabet : Array Char :=
++  "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".toList.toArray
++
++private def base64Chars : List UInt8 → List Char
++  | [] => []
++  | [a] =>
++    [base64Alphabet[a.toNat / 4]!,
++      base64Alphabet[((a.toNat % 4) * 16)]!, '=', '=']
++  | [a, b] =>
++    [base64Alphabet[a.toNat / 4]!,
++      base64Alphabet[((a.toNat % 4) * 16) + (b.toNat / 16)]!,
++      base64Alphabet[((b.toNat % 16) * 4)]!, '=']
++  | a :: b :: c :: rest =>
++    base64Alphabet[a.toNat / 4]! ::
++      base64Alphabet[((a.toNat % 4) * 16) + (b.toNat / 16)]! ::
++      base64Alphabet[((b.toNat % 16) * 4) + (c.toNat / 64)]! ::
++      base64Alphabet[c.toNat % 64]! :: base64Chars rest
++
++@[noinline] def sysLogData (fieldsPtr : Ptr) (fieldCount : UInt64) (s : SvmState) : SvmStep Unit :=
++  let rec readFields (i : Nat) (st : SvmState) (out : List String) : List String :=
++    match i with
++    | 0 => out.reverse
++    | n + 1 =>
++      let index := n.toUInt64
++      let desc := fieldsPtr + index * 16
++      let dataPtr := st.readU64 desc
++      let dataLen := st.readU64 (desc + 8)
++      let field := (List.range dataLen.toNat).map fun offset =>
++        st.readU8 (dataPtr + offset.toUInt64)
++      readFields n st (String.ofList (base64Chars field) :: out)
++  .ok () { s with logs := s.logs ++ ["Program data: " ++ String.intercalate " " (readFields fieldCount.toNat s [])] }
++
+ /-- Log remaining compute units via `sol_log_compute_units_()`. -/
+ @[noinline] def sysLogComputeUnits (s : SvmState) : SvmStep Unit :=
+   .ok () s
+@@ -1008,6 +1042,7 @@ theorem sysInvokeSignedC_system_allocate_and_assign :
+ @[inline] def stackAlloc (size : UInt64) : SolanaM Ptr := rawStackAlloc size
+ @[inline] def log (msg : String) : SolanaM Unit := sysLog msg
+ @[inline] def log64 (a b c d e : UInt64) : SolanaM Unit := sysLog64 a b c d e
++@[inline] def logData (fieldsPtr : Ptr) (fieldCount : UInt64) : SolanaM Unit := sysLogData fieldsPtr fieldCount
+ @[inline] def logComputeUnits : SolanaM Unit := sysLogComputeUnits
+ @[inline] def memcpy (dst src len : UInt64) : SolanaM Unit := sysMemcpy dst src len
+ @[inline] def memset (dst val len : UInt64) : SolanaM Unit := sysMemset dst val len

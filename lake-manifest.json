@@ -1,0 +1,16 @@
+{"version": "1.3.0",
+ "packagesDir": ".lake/packages",
+ "packages":
+ [{"url": "https://github.com/aeyakovenko/lean-svm",
+   "type": "git",
+   "subDir": null,
+   "scope": "",
+   "rev": "0b534f9df7dbb53c39579a1c89f827b26ae20e42",
+   "name": "«lean-svm»",
+   "manifestFile": "lake-manifest.json",
+   "inputRev": "0b534f9df7dbb53c39579a1c89f827b26ae20e42",
+   "inherited": false,
+   "configFile": "lakefile.toml"}],
+ "name": "«szr-lean»",
+ "lakeDir": ".lake",
+ "fixedToolchain": false}

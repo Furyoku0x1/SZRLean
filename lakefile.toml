@@ -1,0 +1,11 @@
+name = "szr-lean"
+version = "0.1.0"
+defaultTargets = ["SZRLean"]
+
+[[require]]
+name = "lean-svm"
+git = "https://github.com/aeyakovenko/lean-svm"
+rev = "0b534f9df7dbb53c39579a1c89f827b26ae20e42"
+
+[[lean_lib]]
+name = "SZRLean"

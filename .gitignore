@@ -1,0 +1,10 @@
+.lake/
+build/
+target/
+*.olean
+*.ilean
+.DS_Store
+keys/
+docs/*
+client/*
+evm-diff/*
