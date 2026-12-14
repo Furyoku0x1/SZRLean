@@ -8,9 +8,11 @@ Share Launch: a fair launch quoted in an index pool share, settled on LeanAMM V2
 
 A creator deposits `sale + pool` tokens. Between `start` and `end`, anyone commits shares (up to
 the hard cap). From `end` (or once the hard cap is reached) until `end + grace`, the creator
-finalizes if the soft cap was met: every committed share and the `pool` tokens open a LeanAMM V2
-pool (share = side A, token = side B, 1% fee), its liquidity is locked for good and the position
-NFT (fee rights) goes to the creator. Contributors then claim `sale × committed / raised` tokens.
+finalizes if the soft cap was met: the committed shares (less 0.01%) and the `pool` tokens open a
+LeanAMM V2 pool (share = side A, token = side B, 1% fee), its liquidity is locked for good and the
+position NFT (fee rights) goes to the creator. Contributors then claim `sale × committed / raised`
+tokens and the same fraction of the 0.01% kept back, which carries that fraction of every index fee
+the share vault earned in escrow (during the sale, and fees contributors' shares brought in).
 If the soft cap is missed, or nobody finalizes before `end + grace`, contributors take their
 shares back and the creator takes the tokens back. Zap (op 6) lets a buyer pay in USDC or wSOL:
 it buys the shares on a LeanAMM V2 share pool and commits them in the same instruction. For any
@@ -18,10 +20,11 @@ other exchange (Jupiter, say) the client puts the swap between Mark (op 7) and C
 (op 8), which commits the shares the wallet gained since the mark.
 
 Finalize refuses an AMM share vault that is not a registered index venue (its index fees would
-be stranded). Registration needs the Global manager's signature, so the finalize transaction
-creates the AMM vaults, registers the share vault and opens the pool together: the pool key is
-not fixed in advance, because LeanAMM refuses to open on a vault that already holds dust and a
-vault address known early can be dusted by anyone.
+be stranded); index opcode 30 opens it without the manager. One transaction should create the
+AMM vaults, open the share vault as a venue and finalize: the pool key is not fixed in advance,
+because LeanAMM refuses to open on a vault that already holds dust and a vault address known
+early can be dusted by anyone. Only the creator finalizes, and should stake the position NFT in
+the same transaction (a dust LP staked first would take every index fee until then).
 
 Launch record (256 bytes, a program-owned keypair account that signs announce):
   0 state (1 open, 2 finalized, 3 failed), 1 authority bump, 2 share decimals, 3 token decimals,
@@ -44,13 +47,18 @@ namespace SZRLean.Launcher
 
 def tagAuth : UInt32 := 0x68747561 -- "auth"
 def tagReceipt : UInt32 := 0x74706372 -- "rcpt"
-def launchSize : UInt64 := 256
+def launchSize : UInt64 := 264
 def receiptSize : UInt64 := 56
 -- ponytail: mainnet rent (3480 lamports/byte-year × 2 years); read the Rent sysvar if it changes.
 def receiptRent : UInt64 := (128 + receiptSize) * 6960
 def grace : UInt64 := 172_800 -- 48 h to finalize after the close
 def ammFee : UInt64 := 10_000_000 -- 1%, parts per billion
 def maxExtras : UInt64 := 8 -- LeanAMM forwards at most 8 hook accounts per transfer
+/-- Finalize keeps `raised / keptDiv` shares (0.01%) in the share vault, with every index fee
+the vault earned in escrow; each claim pays `vault balance × committed / unclaimed` of them
+(so shares anyone else sends in go to contributors too), and the share transfer carries that
+fraction of the fees along. -/
+def keptDiv : UInt64 := 10_000
 
 -- LeanAMM V2, E7t84KhzNoYonT5UmzYKPVvW3WJKazj2Q34A1fhiCDJs
 def amm0 : UInt64 := 0x66ff2f90e637ebc2
@@ -80,6 +88,7 @@ def oHard : UInt64 := 224
 def oSale : UInt64 := 232
 def oPool : UInt64 := 240
 def oRaised : UInt64 := 248
+def oUnclaimed : UInt64 := 256 -- committed shares not yet claimed, from finalize
 
 -- Custom errors.
 def eState : UInt64 := Err.custom 1
@@ -205,6 +214,8 @@ private def extras (arr fromIdx count : UInt64) : SolanaM Unit := do
 /-- Pay `amount` of the launch's shares from its vault, signed by the authority. -/
 private def payShares (shareProg vault mint dest auth launch : AccountView) (amount : UInt64)
     (fromIdx count : UInt64) : SolanaM Unit := do
+  -- The authority signs this CPI: only ever into Token-2022 itself.
+  SZRLean.Program.checkToken2022 shareProg
   let ex ← stackAlloc 64
   extras ex fromIdx count
   SZRLean.Program.transferCheckedWithExtrasSigned shareProg vault mint dest auth amount
@@ -213,6 +224,8 @@ private def payShares (shareProg vault mint dest auth launch : AccountView) (amo
 
 private def payTokens (tokenProg vault mint dest auth launch : AccountView) (amount : UInt64) :
     SolanaM Unit := do
+  -- The authority signs this CPI: only ever into SPL Token itself (sale tokens are classic).
+  checkTokenProg tokenProg
   tokenTransferCheckedSigned tokenProg vault mint dest auth amount
     (← AccountView.readDataU8 launch oTokenDec) tagAuth (key launch)
     (← AccountView.readDataU8 launch oBump)
@@ -245,7 +258,8 @@ private def announce (n : UInt64) (ix : Ptr) (len : UInt64) (programId : Ptr) : 
   let hard ← loadU64 ix 32
   let sale ← loadU64 ix 40
   let pool ← loadU64 ix 48
-  SolanaM.require (start < close && 0 < soft && soft <= hard && sale > 0 && pool > 0) eParams
+  -- `soft >= keptDiv`: finalize always keeps at least one share for the escrowed fees.
+  SolanaM.require (start < close && keptDiv <= soft && soft <= hard && sale > 0 && pool > 0) eParams
   let _ ← checkedAdd64 close grace
   -- A fixed-supply, unfreezable classic token: a live mint authority could mint after finalize
   -- and sell into the locked pool for every committed share. ponytail: classic only; Token-2022
@@ -255,6 +269,22 @@ private def announce (n : UInt64) (ix : Ptr) (len : UInt64) (programId : Ptr) : 
   SolanaM.require ((← AccountView.readDataU32 tokenMint 0) == 0 &&
     (← AccountView.readDataU32 tokenMint 46) == 0) eParams
   SolanaM.require (!(← pubkeyEq (key shareMint) (key tokenMint))) eParams
+  -- The quote is an index share: a Token-2022 mint with a transfer hook set.
+  SolanaM.require ((← AccountView.dataLen shareMint) >= 234) eParams
+  let t22 ← stackAlloc 32
+  storeU64 t22 0 SZRLean.TransferHook.token2022Key0
+  storeU64 t22 8 SZRLean.TransferHook.token2022Key1
+  storeU64 t22 16 SZRLean.TransferHook.token2022Key2
+  storeU64 t22 24 SZRLean.TransferHook.token2022Key3
+  SolanaM.require (← pubkeyEq (AccountView.ownerPtr shareMint) t22) Err.illegalOwner
+  -- Its first extension is TransferHook (type 14, 64 bytes), so its hook program is at 202.
+  SolanaM.require ((← AccountView.readDataU8 shareMint 165) == 1 &&
+    (← AccountView.readDataU8 shareMint 166) == 14 && (← AccountView.readDataU8 shareMint 167) == 0 &&
+    (← AccountView.readDataU8 shareMint 168) == 64 && (← AccountView.readDataU8 shareMint 169) == 0)
+    eParams
+  let zero ← stackAlloc 32
+  CPI.zeroWords zero 0 4
+  SolanaM.require (!(← pubkeyEq (AccountView.dataPtr shareMint + 202) zero)) eParams
   checkVault shareVault shareMint (key auth)
   checkVault tokenVault tokenMint (key auth)
   let total ← checkedAdd64 sale pool
@@ -279,6 +309,7 @@ private def announce (n : UInt64) (ix : Ptr) (len : UInt64) (programId : Ptr) : 
   storeU64 d oSale sale
   storeU64 d oPool pool
   storeU64 d oRaised 0
+  storeU64 d oUnclaimed 0
 
 /-- The sale is open now, and these are its share mint and vault. -/
 private def openSale (wallet launch shareMint vault shareProg : AccountView) (programId : Ptr) :
@@ -552,7 +583,7 @@ private def zap (n : UInt64) (ix : Ptr) (len : UInt64) (programId : Ptr) : Solan
     (if bought < room then bought else room) (16 + swapHooks) commitHooks programId
 
 /-! ## 2 Finalize
-Data `[2, ammAuthBump]`. Accounts: payer (S), launch (W), authority, share mint, token mint, share
+Data `[2, ammAuthBump]`. Accounts: creator (S), launch (W), authority, share mint, token mint, share
 vault (W), token vault (W), share token program, token program, SPL Token (position NFT), LeanAMM
 V2, AMM pool (S,W), AMM authority, AMM share vault (W), AMM token vault (W), position (S,W), NFT
 mint (W), the authority's NFT account (W), creator's NFT account (W), then the share mint's
@@ -581,6 +612,9 @@ private def finalize (n : UInt64) (ix : Ptr) (len : UInt64) (programId : Ptr) : 
   let nftOut ← acct 18
   SolanaM.require (← AccountView.isSigner (← acct 0)) Err.missingRequiredSignature
   loadLaunch launch programId stOpen
+  -- Only the creator: a third party could finalize, then stake a dust position on the new pool
+  -- before the creator and take every index fee. Unfinalized launches refund after the grace.
+  requireKeyAt (← acct 0) (field launch oCreator)
   SolanaM.require (← AccountView.isWritable launch) Err.invalidAccountData
   requireKeyAt shareMint (field launch oShareMint)
   requireKeyAt tokenMint (field launch oTokenMint)
@@ -597,16 +631,15 @@ private def finalize (n : UInt64) (ix : Ptr) (len : UInt64) (programId : Ptr) : 
   SolanaM.require ((t >= close || raised == (← AccountView.readDataU64 launch oHard)) &&
     t < close + grace) eTime
   SolanaM.require (raised >= (← AccountView.readDataU64 launch oSoft)) eCap
-  -- The AMM share vault must be a registered index venue: the hook's destination holder record
-  -- (hook account 2, owned by the hook program at hook account 3) binds it and has the flag.
-  -- ponytail: positional; a finalizer could put a look-alike holder and program here ahead of
-  -- the real hook accounts. That only strands the vault's index fees; check the mint's
-  -- TransferHook program id if that matters.
+  -- The AMM share vault must be a registered index venue. Its holder record (hook account 2) is
+  -- checked against the share mint's own TransferHook program: the canonical ["hold", vault]
+  -- PDA of that program, owned by it, flagged as a venue.
   let hooks := n - 19
   SolanaM.require (hooks >= 4 && hooks <= maxExtras) Err.notEnoughAccountKeys
   let holder ← acct 21
-  let hookProg ← acct 22
-  SolanaM.require (← pubkeyEq (AccountView.ownerPtr holder) (key hookProg)) eVenue
+  let hookProg := AccountView.dataPtr shareMint + 202
+  let _ ← canonicalBump holder SZRLean.Program.tagHolder (key vaultA) hookProg
+  SolanaM.require (← pubkeyEq (AccountView.ownerPtr holder) hookProg) eVenue
   SolanaM.require ((← AccountView.dataLen holder) >= 72 &&
     (← pubkeyEq (AccountView.dataPtr holder + 40) (key vaultA)) &&
     (← AccountView.readDataU8 holder 3) == 1) eVenue
@@ -614,12 +647,14 @@ private def finalize (n : UInt64) (ix : Ptr) (len : UInt64) (programId : Ptr) : 
   SolanaM.require (← pubkeyEq (AccountView.ownerPtr nftOut) (key spl)) Err.illegalOwner
   SolanaM.require (← pubkeyEq (AccountView.dataPtr nftOut + 32) (field launch oCreator)) eVault
   AccountView.writeDataU8 launch oState stFinalized
+  AccountView.writeDataU64 launch oUnclaimed (← AccountView.readDataU64 launch oRaised)
   pubkeyCopy (field launch oAmmPool) (key pool)
   let poolTokens ← AccountView.readDataU64 launch oPool
-  let shareLeft ← checkedSub64 (← AccountView.readDataU64 shareVault 64) raised
+  let offered := raised - raised / keptDiv
+  let shareLeft ← checkedSub64 (← AccountView.readDataU64 shareVault 64) offered
   let tokenLeft ← checkedSub64 (← AccountView.readDataU64 tokenVault 64) poolTokens
   createAmmPool amm launch auth shareMint tokenMint shareVault tokenVault shareProg tokenProg spl
-    pool ammAuth vaultA vaultB position nft nftHeld (← loadU8 ix 1) raised poolTokens hooks
+    pool ammAuth vaultA vaultB position nft nftHeld (← loadU8 ix 1) offered poolTokens hooks
   let liq ← AccountView.readDataU64 pool 208
   lockAll amm launch auth pool position nftHeld liq
   tokenTransferCheckedSigned spl nftHeld nft nftOut auth 1 0 tagAuth (key launch)
@@ -631,15 +666,18 @@ private def finalize (n : UInt64) (ix : Ptr) (len : UInt64) (programId : Ptr) : 
     (← AccountView.readDataU64 tokenVault 64) == tokenLeft) ePool
   SolanaM.require ((← pubkeyEq (p + 16) (key shareMint)) && (← pubkeyEq (p + 48) (key tokenMint)) &&
     (← pubkeyEq (p + 80) (key vaultA)) && (← pubkeyEq (p + 112) (key vaultB))) ePool
-  SolanaM.require ((← loadU64 p 176) == raised && (← loadU64 p 184) == poolTokens &&
+  SolanaM.require ((← loadU64 p 176) == offered && (← loadU64 p 184) == poolTokens &&
     liq > 0 && (← loadU64 p 216) == liq) ePool
   SolanaM.require ((← AccountView.readDataU64 nftOut 64) == 1) ePool
 
 /-! ## 3 Claim
-Data `[3]`. Accounts: contributor (S), launch, authority, receipt (W), token mint, token vault (W),
-contributor's token account (W), token program. -/
+Data `[3]`. Accounts: contributor (S), launch (W), authority, receipt (W), token mint, token vault (W),
+contributor's token account (W), token program, share mint, share vault (W), contributor's share
+account (W), share token program, then the share mint's transfer-hook accounts (vault →
+contributor account). Pays the sale tokens and the contributor's part of the kept shares, whose
+escrowed index fees move with them. -/
 private def claim (n : UInt64) (len : UInt64) (programId : Ptr) : SolanaM Unit := do
-  SolanaM.require (n == 8) Err.notEnoughAccountKeys
+  SolanaM.require (n >= 12) Err.notEnoughAccountKeys
   SolanaM.require (len == 1) Err.invalidInstructionData
   let wallet ← acct 0
   let launch ← acct 1
@@ -657,9 +695,18 @@ private def claim (n : UInt64) (len : UInt64) (programId : Ptr) : SolanaM Unit :
   let committed ← AccountView.readDataU64 receipt 0
   SolanaM.require (committed > 0) eNothing
   AccountView.writeDataU64 receipt 0 0
-  let out ← SZRLean.U256.mulDiv64 (← AccountView.readDataU64 launch oSale) committed
-    (← AccountView.readDataU64 launch oRaised)
+  let raised ← AccountView.readDataU64 launch oRaised
+  let out ← SZRLean.U256.mulDiv64 (← AccountView.readDataU64 launch oSale) committed raised
   payTokens tokenProg vault tokenMint dest auth launch out
+  let shareMint ← acct 8
+  let shareVault ← acct 9
+  requireKeyAt shareMint (field launch oShareMint)
+  requireKeyAt shareVault (field launch oShareVault)
+  let unclaimed ← AccountView.readDataU64 launch oUnclaimed
+  AccountView.writeDataU64 launch oUnclaimed (← checkedSub64 unclaimed committed)
+  let kept ← SZRLean.U256.mulDiv64 (← AccountView.readDataU64 shareVault 64) committed unclaimed
+  if kept > 0 then
+    payShares (← acct 11) shareVault shareMint (← acct 10) auth launch kept 12 (n - 12)
 
 /-! ## 4 Refund
 Data `[4]`. Accounts: contributor (S), launch (W), authority, receipt (W), share mint, share vault

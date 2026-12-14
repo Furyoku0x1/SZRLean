@@ -13,12 +13,16 @@ fi
 
 if ! rg -q 'sysTryFindProgramAddress' "$lean_svm_root/LeanSVM/Runtime.lean" ||
   ! rg -q 'sol_try_find_program_address' "$lean_svm_root/LeanSVM/Compiler/Lower.lean"; then
-  git -C "$lean_svm_root" apply --check "$patch_file"
-  git -C "$lean_svm_root" apply "$patch_file"
+  if ! git -C "$lean_svm_root" apply --reverse --check "$patch_file" 2>/dev/null; then
+    git -C "$lean_svm_root" apply --check "$patch_file"
+    git -C "$lean_svm_root" apply "$patch_file"
+  fi
 fi
 
 if ! rg -q 'sysLogData' "$lean_svm_root/LeanSVM/Runtime.lean" ||
   ! rg -q 'sol_log_data' "$lean_svm_root/LeanSVM/Compiler/Lower.lean"; then
-  git -C "$lean_svm_root" apply --check "$log_data_patch_file"
-  git -C "$lean_svm_root" apply "$log_data_patch_file"
+  if ! git -C "$lean_svm_root" apply --reverse --check "$log_data_patch_file" 2>/dev/null; then
+    git -C "$lean_svm_root" apply --check "$log_data_patch_file"
+    git -C "$lean_svm_root" apply "$log_data_patch_file"
+  fi
 fi

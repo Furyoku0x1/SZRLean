@@ -66,6 +66,7 @@ def opStake : UInt8 := 26
 def opUnstake : UInt8 := 27
 def opClaimStaked : UInt8 := 28
 def opClaimStakedAmmFees : UInt8 := 29
+def opOpenLeanAmmVenue : UInt8 := 30
 def quoteLogTag : UInt64 := 0x535A5251 -- "SZRQ"
 def eventMagic : UInt32 := 0x45525A53 -- "SZRE" little-endian
 def eventVersion : UInt32 := 1
@@ -132,7 +133,7 @@ private def bumpFeeEpoch (pool : AccountView) : SolanaM Unit := do
 private def checkProgramOwned (account : AccountView) (programId : Ptr) : SolanaM Unit := do
   SolanaM.require (← pubkeyEq (AccountView.ownerPtr account) programId) Err.illegalOwner
 
-private def authorizeInitializer
+def authorizeInitializer
     (payer programAccount programData : AccountView) (programId : Ptr) : SolanaM Unit := do
   SolanaM.require (← AccountView.isSigner payer) Err.missingRequiredSignature
   SolanaM.require (← AccountView.isExecutable programAccount) Err.incorrectProgramId
@@ -152,7 +153,7 @@ private def authorizeInitializer
   SolanaM.require (← pubkeyEq (AccountView.keyPtr payer)
     (AccountView.dataPtr programData + 13)) Err.missingRequiredSignature
 
-private def checkToken2022 (program : AccountView) : SolanaM Unit := do
+def checkToken2022 (program : AccountView) : SolanaM Unit := do
   let key := AccountView.keyPtr program
   let w0 ← loadU64 key 0
   let w1 ← loadU64 key 8
@@ -525,10 +526,9 @@ private def writeTransferExtraAccounts
   if index >= count then return ()
   let account ← loadU64 accounts (index * 8)
   let writable ← AccountView.isWritable account
-  let signer ← AccountView.isSigner account
   let metaIndex := 4 + index
-  writeMeta (metas + metaIndex * 16) account (if writable then 1 else 0)
-    (if signer then 1 else 0)
+  -- Never as a signer: a mint's hook could list any signer of ours (an admin, say) as an extra.
+  writeMeta (metas + metaIndex * 16) account (if writable then 1 else 0) 0
   writeAccountInfo (infos + metaIndex * 56) account
   writeTransferExtraAccounts metas infos accounts (index + 1) count (fuel - 1)
 termination_by fuel.toNat
@@ -1099,6 +1099,20 @@ decreasing_by
   · omega
   · exact UInt64.le_iff_toNat_le.mpr (by rw [h1]; omega)
 
+/-- Fill a freshly allocated Venue record for share account `ownerKey`; returns its activation slot. -/
+private def writeVenueRecord (venue ownerKey : AccountView) (adapterKey : Ptr) (bump staked : UInt8) :
+    SolanaM UInt64 := do
+  CPI.zeroWords (AccountView.dataPtr venue) 0 10
+  pubkeyCopy (AccountView.dataPtr venue + SZRLean.AccountLayout.Venue.ownerKeyOffset.toUInt64)
+    (AccountView.keyPtr ownerKey)
+  AccountView.writeDataU8 venue SZRLean.AccountLayout.Venue.isVenueOffset.toUInt64 1
+  AccountView.writeDataU8 venue SZRLean.AccountLayout.Venue.bumpOffset.toUInt64 bump
+  AccountView.writeDataU8 venue SZRLean.AccountLayout.Venue.stakedOffset.toUInt64 staked
+  pubkeyCopy (AccountView.dataPtr venue + SZRLean.AccountLayout.Venue.adapterOffset.toUInt64) adapterKey
+  let activation ← checkedAdd64 (← SZRLean.FeeAccounting.slot) 1
+  AccountView.writeDataU64 venue SZRLean.AccountLayout.Venue.activationSlotOffset.toUInt64 activation
+  return activation
+
 /-- Opcode 14. Account 7 must sign: the share account's owner, or the manager (for a program's
 vault, such as LeanAMM's), so an adapter cannot claim someone's account as its venue. -/
 private def registerVenue
@@ -1173,17 +1187,7 @@ private def registerVenue
   CPI.systemAllocateSigned systemProgram venue SZRLean.AccountLayout.Venue.size.toUInt64
     tagVenue (AccountView.keyPtr ownerKey) bump
   CPI.systemAssignSigned systemProgram venue programId tagVenue (AccountView.keyPtr ownerKey) bump
-  CPI.zeroWords (AccountView.dataPtr venue) 0 10
-  pubkeyCopy (AccountView.dataPtr venue + SZRLean.AccountLayout.Venue.ownerKeyOffset.toUInt64)
-    (AccountView.keyPtr ownerKey)
-  AccountView.writeDataU8 venue SZRLean.AccountLayout.Venue.isVenueOffset.toUInt64 1
-  AccountView.writeDataU8 venue SZRLean.AccountLayout.Venue.bumpOffset.toUInt64 bump
-  pubkeyCopy (AccountView.dataPtr venue + SZRLean.AccountLayout.Venue.adapterOffset.toUInt64)
-    (AccountView.keyPtr adapterKey)
-  AccountView.writeDataU64 venue SZRLean.AccountLayout.Venue.activationSlotOffset.toUInt64
-    (← checkedAdd64 (← SZRLean.FeeAccounting.slot) 1)
-  let activationSlot ← AccountView.readDataU64 venue
-    SZRLean.AccountLayout.Venue.activationSlotOffset.toUInt64
+  let activationSlot ← writeVenueRecord venue ownerKey (AccountView.keyPtr adapterKey) bump 0
   let emptyKey ← stackAlloc 32
   CPI.zeroWords emptyKey 0 4
   emitTokenEvent eventVenueRegistered emptyKey (AccountView.keyPtr ownerKey)
@@ -4687,10 +4691,11 @@ private def swapPool
     requirePoolHookCallback poolHookInstructions poolHookProgram pool global trader mintIn mintOut
       poolHookExtraCount false quoteAmountIn quoteAmountOut programId
 
-/-! ## LeanAMM V2 position staking (opcodes 25–28)
+/-! ## LeanAMM V2 position staking (opcodes 25–29)
 
 A venue's index-pool fees go to the LPs of the LeanAMM pool whose vault it is, by staked
-liquidity. Stakers hand their position NFT to the stake pool; the program never calls LeanAMM.
+liquidity. Stakers hand their position NFT to the stake pool. Only opcode 29 calls LeanAMM (its
+ClaimFees, signed by the stake pool), so a LeanAMM upgrade cannot trap staked NFTs or index fees.
 Before staked liquidity changes, every fee slot is harvested: the venue's newly earned fees are
 added to the per-liquidity accumulator, or go to the protocol when nothing is staked. The fees
 stay booked as the venue holder's until a staker claims them.
@@ -4893,6 +4898,20 @@ decreasing_by
   harvestLoop (← acct 7) pool (← acct 5) 0 feeCount.toUInt64
     (← AccountView.readDataU64 (← acct 4) 64) 16
 
+/-- Fill a freshly allocated StakePool for `venue` of index `pool` and LeanAMM pool `ammPool`. -/
+private def writeStakePoolRecord (stakePool pool venue ammPool : AccountView) (bump : UInt8) :
+    SolanaM Unit := do
+  CPI.zeroWords (AccountView.dataPtr stakePool) 0 (SZRLean.AccountLayout.StakePool.size.toUInt64 >>> 3)
+  AccountView.writeDataU8 stakePool SZRLean.AccountLayout.StakePool.versionOffset.toUInt64
+    SZRLean.AccountLayout.version
+  AccountView.writeDataU8 stakePool SZRLean.AccountLayout.StakePool.bumpOffset.toUInt64 bump
+  pubkeyCopy (AccountView.dataPtr stakePool + SZRLean.AccountLayout.StakePool.poolKeyOffset.toUInt64)
+    (AccountView.keyPtr pool)
+  pubkeyCopy (AccountView.dataPtr stakePool + SZRLean.AccountLayout.StakePool.venueKeyOffset.toUInt64)
+    (AccountView.keyPtr venue)
+  pubkeyCopy (AccountView.dataPtr stakePool + SZRLean.AccountLayout.StakePool.ammPoolOffset.toUInt64)
+    (AccountView.keyPtr ammPool)
+
 /-- Opcode 25: the venue's adapter hands its fees to the stakers of its LeanAMM pool, for good.
 Data `[25, bump, rent_top_up:u64]`; account 9 System Program, 10 the signer's Adapter record
 (approved); inner Pools from 11. -/
@@ -4930,16 +4949,7 @@ private def initStaking
   CPI.systemAllocateSigned systemProgram stakePool SZRLean.AccountLayout.StakePool.size.toUInt64
     tagStakePool (AccountView.keyPtr venue) bump
   CPI.systemAssignSigned systemProgram stakePool programId tagStakePool (AccountView.keyPtr venue) bump
-  CPI.zeroWords (AccountView.dataPtr stakePool) 0 (SZRLean.AccountLayout.StakePool.size.toUInt64 >>> 3)
-  AccountView.writeDataU8 stakePool SZRLean.AccountLayout.StakePool.versionOffset.toUInt64
-    SZRLean.AccountLayout.version
-  AccountView.writeDataU8 stakePool SZRLean.AccountLayout.StakePool.bumpOffset.toUInt64 bump
-  pubkeyCopy (AccountView.dataPtr stakePool + SZRLean.AccountLayout.StakePool.poolKeyOffset.toUInt64)
-    (AccountView.keyPtr (← acct 2))
-  pubkeyCopy (AccountView.dataPtr stakePool + SZRLean.AccountLayout.StakePool.venueKeyOffset.toUInt64)
-    (AccountView.keyPtr venue)
-  pubkeyCopy (AccountView.dataPtr stakePool + SZRLean.AccountLayout.StakePool.ammPoolOffset.toUInt64)
-    (AccountView.keyPtr (← acct 8))
+  writeStakePoolRecord stakePool (← acct 2) venue (← acct 8) bump
   -- The adapter can no longer collect: its key is replaced by the stake pool's, which never signs.
   pubkeyCopy (AccountView.dataPtr venueRecord + SZRLean.AccountLayout.Venue.adapterOffset.toUInt64)
     (AccountView.keyPtr stakePool)
@@ -5050,6 +5060,15 @@ private def stakePosition
   SolanaM.require ((← AccountView.dataLen nftMint) >= 82 &&
     (← AccountView.readDataU64 nftMint 36) == 1 && (← AccountView.readDataU8 nftMint 44) == 0)
     Err.invalidArgument
+  -- Classic SPL only: a Token-2022 NFT could carry a permanent delegate that pulls it from custody.
+  checkTokenProg (← acct 15)
+  SolanaM.require (← pubkeyEq (AccountView.ownerPtr nftMint) (AccountView.keyPtr (← acct 15)))
+    Err.incorrectProgramId
+  -- Nobody but LeanAMM can mint a second unit later (LeanAMM revokes the authority).
+  let mintAuthTag ← AccountView.readDataU32 nftMint 0
+  SolanaM.require (mintAuthTag == 0 || (mintAuthTag == 1 &&
+    (← pubkeyEq (AccountView.dataPtr nftMint + 4) (AccountView.dataPtr (← acct 8) + 144))))
+    Err.invalidAccountData
   let liquidity ← positionLiquidity position nftMint
   SolanaM.require (liquidity > 0) Err.invalidArgument
   harvestAll
@@ -5388,6 +5407,108 @@ private def claimStakedAmmFees
     SZRLean.TransferHook.processInternalAt venue shareMint shareDest validation pool venueHolder
       shareHolder 24 got programId
 
+/-- Opcode 30: anyone opens a LeanAMM V2 pool's share vault as a staked venue, before the pool
+exists. Data `[30, venue bump, stake pool bump, LeanAMM authority bump, venue top-up:u64,
+stake pool top-up:u64]` (20 bytes). Accounts: 0 payer (S,W), 1 Global, 2 Pool, 3 share mint,
+4 the vault: an empty Token-2022 account of the share mint, owned by LeanAMM's `["auth", 8]`,
+5 its Holder (w), 6 Venue PDA (w, new), 7 StakePool PDA (w, new), 8 the LeanAMM pool's key (its
+account need not exist yet), 9 System Program. Replaces opcodes 13 + 14 + 25 for LeanAMM vaults:
+no adapter and no manager, because only LeanAMM can sign for that vault and its index fees can
+only go to stakers of that pool's positions (opcode 26 checks the live pool holds this vault).
+Run it in the transaction that creates the vault and the LeanAMM pool: the vault must be empty. -/
+private def openLeanAmmVenue
+    (payer : AccountView) (n : UInt64) (ixPtr : Ptr) (ixLen : UInt64)
+    (programId : Ptr) : SolanaM Unit := do
+  SolanaM.require (n == 10) Err.notEnoughAccountKeys
+  SolanaM.require (ixLen == 20) Err.invalidInstructionData
+  SolanaM.require (← AccountView.isSigner payer) Err.missingRequiredSignature
+  let global ← acct 1
+  let pool ← acct 2
+  let shareMint ← acct 3
+  let vault ← acct 4
+  let holder ← acct 5
+  let venue ← acct 6
+  let stakePool ← acct 7
+  let ammPool ← acct 8
+  let systemProgram ← acct 9
+  CPI.checkSystemProg systemProgram
+  -- Global, and a started-or-not Pool of this program whose share mint is account 3.
+  checkProgramOwned global programId
+  SolanaM.require ((← AccountView.dataLen global) == SZRLean.AccountLayout.Global.size.toUInt64)
+    Err.invalidAccountData
+  checkGlobalAddress global programId
+  checkProgramOwned pool programId
+  SolanaM.require ((← AccountView.dataLen pool) == SZRLean.AccountLayout.Pool.size.toUInt64 &&
+    (← AccountView.readDataU8 pool SZRLean.AccountLayout.Pool.versionOffset.toUInt64) ==
+      SZRLean.AccountLayout.version) Err.invalidAccountData
+  SolanaM.require (← pubkeyEq (AccountView.dataPtr pool +
+    SZRLean.AccountLayout.Pool.shareMintOffset.toUInt64) (AccountView.keyPtr shareMint))
+    Err.invalidAccountData
+  -- The vault: an initialized, empty Token-2022 account of this share.
+  let token2022 ← stackAlloc 32
+  storeU64 token2022 0 SZRLean.TransferHook.token2022Key0
+  storeU64 token2022 8 SZRLean.TransferHook.token2022Key1
+  storeU64 token2022 16 SZRLean.TransferHook.token2022Key2
+  storeU64 token2022 24 SZRLean.TransferHook.token2022Key3
+  SolanaM.require (← pubkeyEq (AccountView.ownerPtr vault) token2022) Err.illegalOwner
+  SolanaM.require ((← AccountView.dataLen vault) >= 165 &&
+    (← AccountView.readDataU8 vault 108) == 1) Err.uninitializedAccount
+  SolanaM.require (← pubkeyEq (AccountView.dataPtr vault) (AccountView.keyPtr shareMint))
+    Err.invalidAccountData
+  SolanaM.require ((← AccountView.readDataU64 vault 64) == 0) Err.invalidArgument
+  -- No delegate and no close authority: the owner below is the only key that can move or close it.
+  SolanaM.require ((← AccountView.readDataU32 vault 72) == 0 &&
+    (← AccountView.readDataU32 vault 129) == 0) Err.invalidArgument
+  -- Its owner is LeanAMM V2's authority for `ammPool`: nobody else can sign for it.
+  let amm ← stackAlloc 32
+  storeU64 amm 0 leanAmmKey0
+  storeU64 amm 8 leanAmmKey1
+  storeU64 amm 16 leanAmmKey2
+  storeU64 amm 24 leanAmmKey3
+  let authority ← stackAlloc 32
+  SZRLean.TransferHook.derivedKeyInto tagAuthority (AccountView.keyPtr ammPool) (← loadU8 ixPtr 3)
+    amm authority
+  SolanaM.require (← pubkeyEq (AccountView.dataPtr vault + 32) authority) Err.invalidArgument
+  -- Its holder record: canonical, of this pool, nothing earned (as opcode 14).
+  checkProgramOwned holder programId
+  checkWritable holder
+  SolanaM.require ((← AccountView.dataLen holder) == SZRLean.AccountLayout.Holder.size.toUInt64 &&
+    (← AccountView.readDataU8 holder SZRLean.AccountLayout.Holder.versionOffset.toUInt64) ==
+      SZRLean.AccountLayout.version) Err.invalidAccountData
+  SolanaM.require ((← pubkeyEq (AccountView.dataPtr holder +
+      SZRLean.AccountLayout.Holder.tokenAccountKeyOffset.toUInt64) (AccountView.keyPtr vault)) &&
+    (← pubkeyEq (AccountView.dataPtr holder +
+      SZRLean.AccountLayout.Holder.poolKeyOffset.toUInt64) (AccountView.keyPtr pool)))
+    Err.invalidAccountData
+  checkCanonicalProgramAddress holder tagHolder (AccountView.keyPtr vault)
+    (← AccountView.readDataU8 holder SZRLean.AccountLayout.Holder.bumpOffset.toUInt64) programId
+  requireNothingEarned holder 0 SZRLean.AccountLayout.maxFeeTokens.toUInt64
+  SolanaM.require ((← AccountView.readDataU8 holder
+    SZRLean.AccountLayout.Holder.venueOffset.toUInt64) == 0) Err.accountAlreadyInitialized
+  -- The Venue and StakePool records, new, at their PDAs.
+  checkWritable venue
+  checkWritable stakePool
+  SolanaM.require ((← AccountView.dataLen venue) == 0 && (← AccountView.dataLen stakePool) == 0)
+    Err.accountAlreadyInitialized
+  let venueBump ← loadU8 ixPtr 1
+  let stakeBump ← loadU8 ixPtr 2
+  checkProgramAddress venue tagVenue (AccountView.keyPtr vault) venueBump programId
+  checkProgramAddress stakePool tagStakePool (AccountView.keyPtr vault) stakeBump programId
+  checkWritable payer
+  createProgramAccount systemProgram payer venue (← loadU64 ixPtr 4)
+    SZRLean.AccountLayout.Venue.size.toUInt64 programId tagVenue (AccountView.keyPtr vault) venueBump
+  createProgramAccount systemProgram payer stakePool (← loadU64 ixPtr 12)
+    SZRLean.AccountLayout.StakePool.size.toUInt64 programId tagStakePool (AccountView.keyPtr vault)
+    stakeBump
+  AccountView.writeDataU8 holder SZRLean.AccountLayout.Holder.venueOffset.toUInt64 1
+  -- Staked from the start: its adapter is the stake pool, which never signs opcode 16.
+  let activationSlot ← writeVenueRecord venue vault (AccountView.keyPtr stakePool) venueBump 1
+  writeStakePoolRecord stakePool pool vault ammPool stakeBump
+  let emptyKey ← stackAlloc 32
+  CPI.zeroWords emptyKey 0 4
+  emitTokenEvent eventVenueRegistered emptyKey (AccountView.keyPtr vault)
+    (AccountView.keyPtr stakePool) (AccountView.keyPtr venue) activationSlot 0
+
 def entrypoint (input : Ptr) : SolanaM Unit := do
   let (n, first, instruction, programId) ← Input.parseIxOnly input
   SZRLean.Accounts.build first n
@@ -5453,6 +5574,8 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
     claimStakerFees first n instruction.ptr instruction.len programId
   else if opcode == opClaimStakedAmmFees then
     claimStakedAmmFees first n instruction.ptr instruction.len programId
+  else if opcode == opOpenLeanAmmVenue then
+    openLeanAmmVenue first n instruction.ptr instruction.len programId
   else
     SolanaM.require false Err.invalidInstructionData
 
