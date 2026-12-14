@@ -65,6 +65,7 @@ def opInitStaking : UInt8 := 25
 def opStake : UInt8 := 26
 def opUnstake : UInt8 := 27
 def opClaimStaked : UInt8 := 28
+def opClaimStakedAmmFees : UInt8 := 29
 def quoteLogTag : UInt64 := 0x535A5251 -- "SZRQ"
 def eventMagic : UInt32 := 0x45525A53 -- "SZRE" little-endian
 def eventVersion : UInt32 := 1
@@ -5134,8 +5135,11 @@ private def unstakePosition
     (← AccountView.readDataU8 stakePool SZRLean.AccountLayout.StakePool.bumpOffset.toUInt64)
 
 /-- Pay `amount` of fee slot `index` from Global custody (accounts 11–15: mint, vault (w),
-destination (w), token program, Asset record (w)). Hooked fee mints are refused. -/
-@[noinline] private def payStakerFees (index amount : UInt64) (programId : Ptr) : SolanaM Unit := do
+destination (w), token program, Asset record (w)). `hookAt`: when the fee mint is an inner pool's share, the four hook accounts (the Global
+vault's holder, the destination's holder, validation, hook program) start there, after the
+`innerCount` inner Pools from 16. -/
+@[noinline] private def payStakerFees (index amount innerCount hookAt : UInt64) (hooked : Bool)
+    (programId : Ptr) : SolanaM Unit := do
   let global ← acct 1
   let pool ← acct 2
   let mint ← acct 11
@@ -5152,8 +5156,8 @@ destination (w), token program, Asset record (w)). Hooked fee mints are refused.
     Err.illegalOwner
   SolanaM.require (← pubkeyEq (AccountView.ownerPtr vault) (AccountView.keyPtr tokenProgram))
     Err.illegalOwner
-  -- ponytail: nested-share fee slots need the share hook bundle; add it when such a pool is staked.
-  SolanaM.require (!(← checkPoolMintExtensions mint tokenProgram programId)) Err.invalidArgument
+  SolanaM.require ((← checkPoolMintExtensions mint tokenProgram programId) == hooked)
+    Err.invalidArgument
   SolanaM.require ((← AccountView.dataLen vault) >= 165) Err.accountDataTooSmall
   SolanaM.require (← pubkeyEq (AccountView.dataPtr vault + 32) (AccountView.keyPtr global))
     Err.invalidAccountData
@@ -5166,7 +5170,14 @@ destination (w), token program, Asset record (w)). Hooked fee mints are refused.
   let owed ← AccountView.readDataU64 pool owedOffset
   SolanaM.require (amount <= owed) Err.invalidAccountData
   AccountView.writeDataU64 pool owedOffset (owed - amount)
-  transferFromGlobal tokenProgram vault mint destination global amount (← rawLoadU8 (config + 104))
+  let decimals ← rawLoadU8 (config + 104)
+  if hooked then
+    let innerPool ← findInnerPoolForShare 16 mint innerCount
+    transferFromGlobalWithShareHook tokenProgram vault mint destination global innerPool
+      (← acct hookAt) (← acct (hookAt + 1)) (← acct (hookAt + 2)) (← acct (hookAt + 3))
+      amount decimals programId
+  else
+    transferFromGlobal tokenProgram vault mint destination global amount decimals
   subtractAssetLiability asset amount
   requireAssetCovered vault (← AccountView.readDataU64 asset
     SZRLean.AccountLayout.Asset.liabilityOffset.toUInt64)
@@ -5174,14 +5185,18 @@ destination (w), token program, Asset record (w)). Hooked fee mints are refused.
     (AccountView.keyPtr mint) (AccountView.keyPtr destination) amount 0
 
 /-- Opcode 28: claim a staker's fees in one slot. Data `[28, index]`. Accounts 9 position,
-10 Staker record (w), 11–15 as `payStakerFees`; inner Pools from 16. -/
+10 Staker record (w), 11–15 as `payStakerFees`; inner Pools from 16, then, when the fee mint is
+an inner pool's share, its four hook accounts. -/
 private def claimStakerFees
     (signer : AccountView) (n : UInt64) (ixPtr : Ptr) (ixLen : UInt64)
     (programId : Ptr) : SolanaM Unit := do
   SolanaM.require (ixLen == 2) Err.invalidInstructionData
   SolanaM.require (n >= 16) Err.notEnoughAccountKeys
   SolanaM.require (← AccountView.isSigner signer) Err.missingRequiredSignature
-  checkStakeHead 16 n false programId
+  let hooked ← checkPoolMintExtensions (← acct 11) (← acct 14) programId
+  SolanaM.require (!hooked || n >= 20) Err.notEnoughAccountKeys
+  let headN := if hooked then n - 4 else n
+  checkStakeHead 16 headN false programId
   checkStakePool programId
   let pool ← acct 2
   let holder ← acct 5
@@ -5211,7 +5226,167 @@ private def claimStakerFees
     SolanaM.require (paid <= reserved && reserved <= earned) Err.invalidAccountData
     AccountView.writeDataU64 holder earnedOffset (earned - paid)
     AccountView.writeDataU64 stakePool reservedOffset (reserved - paid)
-    payStakerFees index paid programId
+    payStakerFees index paid (headN - 16) headN hooked programId
+
+/-- LeanAMM V2 ClaimFees (op 4, no hook accounts) for the staked position, signed by the stake
+pool that holds its NFT: `accs` are the 13 accounts in LeanAMM's order. -/
+@[noinline] private def invokeAmmClaim (accs : Ptr) (stakePool venue : AccountView) : SolanaM Unit := do
+  let buf ← stackAlloc 1112
+  let metas := buf + 40
+  let infos := buf + 40 + 13 * 16
+  let data := buf + 40 + 13 * 16 + 13 * 56
+  let sbuf := data + 8
+  storeU8 data 0 4
+  storeU8 data 1 0
+  storeU8 data 2 0
+  -- payer (stake pool, signs), pool, authority, position, custody NFT account (read-only), mint A,
+  -- mint B, vault A, vault B, destination A, destination B, program A, program B.
+  let writable : UInt64 := 0x078A -- bits 1, 3, 7, 8, 9, 10
+  writeLoop metas infos accs writable 0 13
+  CPI.writeMeta metas stakePool 0 1
+  CPI.writeInstruction buf (AccountView.keyPtr (← acct 9)) metas 13 data 3
+  let seeds := sbuf + 8
+  let signers := sbuf + 56
+  storeU32 sbuf 0 tagStakePool
+  storeU8 sbuf 4 (← AccountView.readDataU8 stakePool SZRLean.AccountLayout.StakePool.bumpOffset.toUInt64)
+  storeU64 seeds 0 sbuf
+  storeU64 seeds 8 4
+  storeU64 seeds 16 (AccountView.keyPtr venue)
+  storeU64 seeds 24 32
+  storeU64 seeds 32 (sbuf + 4)
+  storeU64 seeds 40 1
+  storeU64 signers 0 seeds
+  storeU64 signers 8 3
+  let rc ← sysInvokeSignedC buf infos 13 signers 1
+  SolanaM.require (rc == 0) rc
+where
+  writeLoop (metas infos accs writable i fuel : UInt64) : SolanaM Unit := do
+    if h : fuel = 0 then return ()
+    let a ← loadU64 accs (i * 8)
+    CPI.writeMeta (metas + i * 16) a (if (writable >>> i) &&& 1 == 1 then 1 else 0) 0
+    CPI.writeAccountInfo (infos + i * 56) a
+    writeLoop metas infos accs writable (i + 1) (fuel - 1)
+  termination_by fuel.toNat
+  decreasing_by
+    have h1 : (1 : UInt64).toNat = 1 := rfl
+    have hpos : 0 < fuel.toNat := by
+      have hne : fuel.toNat ≠ 0 := fun hz => h (UInt64.toNat_inj.mp (by rw [hz]; rfl))
+      omega
+    change (fuel - 1).toNat < fuel.toNat
+    rw [UInt64.toNat_sub_of_le, h1]
+    · omega
+    · exact UInt64.le_iff_toNat_le.mpr (by rw [h1]; omega)
+
+/-- Opcode 29: the staker of a LeanAMM position claims its LeanAMM LP fees while the NFT stays
+staked. Data `[29]`. Accounts 0–8 as staking (8 the LeanAMM pool, writable; 3 the share mint,
+writable), 9 LeanAMM V2, 10 position (w), 11 position NFT mint, 12 LeanAMM pool authority, 13 the
+stake pool's NFT account, 14 Staker record, 15 SPL Token, 16 Token-2022, 17 the pool's other mint,
+18 its token program, 19 LeanAMM's vault of it (w), 20 the staker's share account (w), 21 its
+holder record (w), 22 the staker's account of the other mint (w), 23 the share mint's validation
+account, then the pool's writable inner Pool PDAs (in token order). The stake pool signs LeanAMM's ClaimFees with the share hook switched off (the hook is
+this program, which cannot be re-entered through LeanAMM and Token-2022), then the share leg's
+holder fees are settled here, as the hook would have, for exactly the shares that moved. -/
+private def claimStakedAmmFees
+    (signer : AccountView) (n : UInt64) (_ixPtr : Ptr) (ixLen : UInt64)
+    (programId : Ptr) : SolanaM Unit := do
+  SolanaM.require (ixLen == 1) Err.invalidInstructionData
+  SolanaM.require (n >= 24) Err.notEnoughAccountKeys
+  SolanaM.require (← AccountView.isSigner signer) Err.missingRequiredSignature
+  checkStakeHead 24 n true programId
+  checkStakePool programId
+  checkCustody programId
+  let global ← acct 1
+  let pool ← acct 2
+  let shareMint ← acct 3
+  let venue ← acct 4
+  let venueHolder ← acct 5
+  let stakePool ← acct 7
+  let ammPool ← acct 8
+  let amm ← acct 9
+  let position ← acct 10
+  let nftMint ← acct 11
+  let staker ← acct 14
+  let token2022 ← acct 16
+  let otherMint ← acct 17
+  let otherProgram ← acct 18
+  let otherVault ← acct 19
+  let shareDest ← acct 20
+  let shareHolder ← acct 21
+  let otherDest ← acct 22
+  let validation ← acct 23
+  checkStaker staker position programId
+  SolanaM.require (← pubkeyEq (AccountView.dataPtr staker +
+    SZRLean.AccountLayout.Staker.ownerOffset.toUInt64) (AccountView.keyPtr signer))
+    Err.missingRequiredSignature
+  SolanaM.require (← pubkeyEq (AccountView.dataPtr staker +
+    SZRLean.AccountLayout.Staker.nftMintOffset.toUInt64) (AccountView.keyPtr nftMint))
+    Err.invalidAccountData
+  SolanaM.require ((← AccountView.readDataU64 staker
+    SZRLean.AccountLayout.Staker.liquidityOffset.toUInt64) > 0) Err.uninitializedAccount
+  -- LeanAMM itself, this position of this pool, and this NFT.
+  let k := AccountView.keyPtr amm
+  SolanaM.require ((← loadU64 k 0) == leanAmmKey0 && (← loadU64 k 8) == leanAmmKey1 &&
+    (← loadU64 k 16) == leanAmmKey2 && (← loadU64 k 24) == leanAmmKey3) Err.incorrectProgramId
+  requireLeanAmmOwned position 320 leanAmmPositionMagic
+  let q := AccountView.dataPtr position
+  SolanaM.require ((← pubkeyEq (q + 8) (AccountView.keyPtr ammPool)) &&
+    (← pubkeyEq (q + 40) (AccountView.keyPtr nftMint))) Err.invalidAccountData
+  -- Which side is the share: the venue is vault A (80) or vault B (112).
+  let d := AccountView.dataPtr ammPool
+  let shareIsA ← pubkeyEq (d + 80) (AccountView.keyPtr venue)
+  let (shareMintAt, otherMintAt, otherVaultAt) :=
+    if shareIsA then ((16 : UInt64), (48 : UInt64), (112 : UInt64)) else (48, 16, 80)
+  SolanaM.require ((← pubkeyEq (d + shareMintAt) (AccountView.keyPtr shareMint)) &&
+    (← pubkeyEq (d + otherMintAt) (AccountView.keyPtr otherMint)) &&
+    (← pubkeyEq (d + otherVaultAt) (AccountView.keyPtr otherVault)) &&
+    (← pubkeyEq (d + 144) (AccountView.keyPtr (← acct 12)))) Err.invalidAccountData
+  checkToken2022 token2022
+  CPI.checkTokenOr2022Prog otherProgram
+  SolanaM.require (← pubkeyEq (AccountView.ownerPtr otherMint) (AccountView.keyPtr otherProgram))
+    Err.illegalOwner
+  -- Another share of this program would run this hook inside LeanAMM: refused.
+  SolanaM.require (!(← checkPoolMintExtensions otherMint otherProgram programId)) Err.invalidArgument
+  -- Both destinations are the staker's own accounts of the right mints.
+  SolanaM.require ((← pubkeyEq (AccountView.ownerPtr shareDest) (AccountView.keyPtr token2022)) &&
+    (← AccountView.dataLen shareDest) >= 165 &&
+    (← pubkeyEq (AccountView.dataPtr shareDest) (AccountView.keyPtr shareMint)) &&
+    (← pubkeyEq (AccountView.dataPtr shareDest + 32) (AccountView.keyPtr signer))) Err.invalidAccountData
+  SolanaM.require ((← pubkeyEq (AccountView.ownerPtr otherDest) (AccountView.keyPtr otherProgram)) &&
+    (← AccountView.dataLen otherDest) >= 165 &&
+    (← pubkeyEq (AccountView.dataPtr otherDest) (AccountView.keyPtr otherMint)) &&
+    (← pubkeyEq (AccountView.dataPtr otherDest + 32) (AccountView.keyPtr signer))) Err.invalidAccountData
+  SolanaM.require (!(← pubkeyEq (AccountView.keyPtr shareDest) (AccountView.keyPtr venue))) Err.invalidArgument
+  let venueBefore ← AccountView.readDataU64 venue 64
+  let destBefore ← AccountView.readDataU64 shareDest 64
+  let liq0 ← loadU64 q 72
+  let liq1 ← loadU64 q 80
+  let liq2 ← loadU64 q 88
+  let accs ← stackAlloc (13 * 8)
+  storeU64 accs 0 stakePool
+  storeU64 accs 8 ammPool
+  storeU64 accs 16 (← acct 12)
+  storeU64 accs 24 position
+  storeU64 accs 32 (← acct 13)
+  storeU64 accs (if shareIsA then 40 else 48) shareMint
+  storeU64 accs (if shareIsA then 48 else 40) otherMint
+  storeU64 accs (if shareIsA then 56 else 64) venue
+  storeU64 accs (if shareIsA then 64 else 56) otherVault
+  storeU64 accs (if shareIsA then 72 else 80) shareDest
+  storeU64 accs (if shareIsA then 80 else 72) otherDest
+  storeU64 accs (if shareIsA then 88 else 96) token2022
+  storeU64 accs (if shareIsA then 96 else 88) otherProgram
+  setShareHookEnabled token2022 shareMint global false programId
+  invokeAmmClaim accs stakePool venue
+  setShareHookEnabled token2022 shareMint global true programId
+  -- LeanAMM ran with the hook off: settle exactly the shares that moved, and nothing else may have.
+  let moved ← checkedSub64 venueBefore (← AccountView.readDataU64 venue 64)
+  let got ← checkedSub64 (← AccountView.readDataU64 shareDest 64) destBefore
+  SolanaM.require (moved == got) Err.invalidAccountData
+  SolanaM.require ((← loadU64 q 72) == liq0 && (← loadU64 q 80) == liq1 && (← loadU64 q 88) == liq2)
+    Err.invalidAccountData
+  if got > 0 then
+    SZRLean.TransferHook.processInternalAt venue shareMint shareDest validation pool venueHolder
+      shareHolder 24 got programId
 
 def entrypoint (input : Ptr) : SolanaM Unit := do
   let (n, first, instruction, programId) ← Input.parseIxOnly input
@@ -5276,6 +5451,8 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
     unstakePosition first n instruction.ptr instruction.len programId
   else if opcode == opClaimStaked then
     claimStakerFees first n instruction.ptr instruction.len programId
+  else if opcode == opClaimStakedAmmFees then
+    claimStakedAmmFees first n instruction.ptr instruction.len programId
   else
     SolanaM.require false Err.invalidInstructionData
 

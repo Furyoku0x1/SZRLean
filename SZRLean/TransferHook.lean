@@ -613,6 +613,15 @@ def processInternal
   processTransfer source mint destination validation pool fromHolder toHolder 0 amount programId
     false
 
+/-- `processInternal` for a pool with inner pools: its inner Pool PDAs (writable, in outer token
+    order) are the instruction's accounts from `innerAt`, and are validated and synced as the hook
+    would. -/
+def processInternalAt
+    (source mint destination validation pool fromHolder toHolder : AccountView)
+    (innerAt amount : UInt64) (programId : Ptr) : SolanaM Unit :=
+  processTransfer source mint destination validation pool fromHolder toHolder innerAt amount
+    programId false
+
 /-- Requires `SZRLean.Accounts.build` to have run. -/
 def entrypoint (ixPtr ixLen : UInt64) (programId : Ptr) : SolanaM Unit := do
   let n ← SZRLean.Accounts.count
