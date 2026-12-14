@@ -1080,10 +1080,30 @@ private def setHookApproved
   emitTokenEvent eventHookApproved emptyKey (AccountView.keyPtr manager)
     (AccountView.keyPtr hookProgram) emptyKey approved.toUInt64 mode.toUInt64
 
+/-- Every fee slot of a holder record (all 16, nested slots included) has nothing earned. -/
+private def requireNothingEarned (holder : AccountView) (index fuel : UInt64) : SolanaM Unit := do
+  if h : fuel = 0 then return ()
+  if index >= SZRLean.AccountLayout.maxFeeTokens.toUInt64 then return ()
+  SolanaM.require ((← AccountView.readDataU64 holder
+    (SZRLean.AccountLayout.Holder.earnedOffset index.toNat).toUInt64) == 0) Err.invalidArgument
+  requireNothingEarned holder (index + 1) (fuel - 1)
+termination_by fuel.toNat
+decreasing_by
+  have h1 : (1 : UInt64).toNat = 1 := rfl
+  have hpos : 0 < fuel.toNat := by
+    have hne : fuel.toNat ≠ 0 := fun hz => h (UInt64.toNat_inj.mp (by rw [hz]; rfl))
+    omega
+  change (fuel - 1).toNat < fuel.toNat
+  rw [UInt64.toNat_sub_of_le, h1]
+  · omega
+  · exact UInt64.le_iff_toNat_le.mpr (by rw [h1]; omega)
+
+/-- Opcode 14. Account 7 must sign: the share account's owner, or the manager (for a program's
+vault, such as LeanAMM's), so an adapter cannot claim someone's account as its venue. -/
 private def registerVenue
     (adapterKey : AccountView) (n : UInt64) (ixPtr : Ptr) (ixLen : UInt64)
     (programId : Ptr) : SolanaM Unit := do
-  SolanaM.require (n == 7) Err.notEnoughAccountKeys
+  SolanaM.require (n == 8) Err.notEnoughAccountKeys
   SolanaM.require (ixLen == 10) Err.invalidInstructionData
   let global ← acct 1
   -- The venue is one share token account (a LeanAMM vault, say), not an owner.
@@ -1107,6 +1127,8 @@ private def registerVenue
     Err.invalidAccountData
   checkCanonicalProgramAddress holder tagHolder (AccountView.keyPtr ownerKey)
     (← AccountView.readDataU8 holder SZRLean.AccountLayout.Holder.bumpOffset.toUInt64) programId
+  -- Unclaimed earnings stay the account owner's: they would otherwise go to the adapter.
+  requireNothingEarned holder 0 SZRLean.AccountLayout.maxFeeTokens.toUInt64
   AccountView.writeDataU8 holder SZRLean.AccountLayout.Holder.venueOffset.toUInt64 1
   -- A Token-2022 account whose owner is not Global custody, the protocol recipient or the adapter:
   -- the hook never settles Global's records, so a Global venue would pay out stale fees.
@@ -1124,6 +1146,11 @@ private def registerVenue
   SolanaM.require ((← AccountView.dataLen global) == SZRLean.AccountLayout.Global.size.toUInt64)
     Err.invalidAccountData
   checkGlobalAddress global programId
+  let approver ← acct 7
+  SolanaM.require (← AccountView.isSigner approver) Err.missingRequiredSignature
+  SolanaM.require ((← pubkeyEq (AccountView.keyPtr approver) tokenOwner) ||
+    (← pubkeyEq (AccountView.keyPtr approver) (AccountView.dataPtr global +
+      SZRLean.AccountLayout.Global.managerOffset.toUInt64))) Err.missingRequiredSignature
   validateAdapterRecord adapterKey adapterRecord programId
   SolanaM.require ((← AccountView.readDataU8 adapterRecord
     SZRLean.AccountLayout.Adapter.approvedOffset.toUInt64) == 1) Err.invalidArgument
@@ -4054,9 +4081,19 @@ decreasing_by
     (callbackMatches && poolMatches && globalMatches && traderMatches &&
       mintInMatches && mintOutMatches) Err.invalidInstructionData
 
+/-- The running top-level instruction is this program's `opcode` (not a CPI from a wrapper). -/
+@[noinline] private def requireTopLevel (instructions : AccountView) (programId : Ptr) (opcode : UInt8) :
+    SolanaM Unit := do
+  SolanaM.require (← SZRLean.InstructionSysvar.currentInstructionMatches instructions programId opcode)
+    Err.invalidInstructionData
+
 @[noinline] private def requirePoolHookCallback
     (instructions hookProgram pool global trader mintIn mintOut : AccountView)
-    (extraCount : UInt64) (isBefore : Bool) (amountIn amountOut : UInt64) : SolanaM Unit := do
+    (extraCount : UInt64) (isBefore : Bool) (amountIn amountOut : UInt64) (programId : Ptr) :
+    SolanaM Unit := do
+  -- Callbacks sit beside the top-level instruction, so that instruction must be this swap:
+  -- a wrapper CPI-ing N swaps would otherwise run the hook once for all of them.
+  requireTopLevel instructions programId opSwap
   let current ← SZRLean.InstructionSysvar.currentInstructionIndex instructions
   if isBefore then
     SolanaM.require (current > 0 && current != 0xFFFFFFFFFFFFFFFF)
@@ -4141,6 +4178,8 @@ private def routeBeforeHooks
         let sameHookOwner ← nestedHookCallbackForPool instructions hookProgram trader
         let ordinal ← rawLoadU64 beforeOrdinal
         if !sameHookOwner then do
+          -- One route per top-level instruction (see the single-swap check).
+          requireTopLevel instructions programId opSwapRoute
           let current ← SZRLean.InstructionSysvar.currentInstructionIndex instructions
           SolanaM.require (current >= totalBeforeCount &&
             current != 0xFFFFFFFFFFFFFFFF) Err.invalidInstructionData
@@ -4202,6 +4241,7 @@ private def routeAfterHooks
         let sameHookOwner ← nestedHookCallbackForPool instructions hookProgram trader
         let ordinal ← rawLoadU64 afterOrdinal
         if !sameHookOwner then do
+          requireTopLevel instructions programId opSwapRoute
           let amountIn ← rawLoadU64 (resultBuffer + stepIndex * 16)
           let amountOut ← rawLoadU64 (resultBuffer + stepIndex * 16 + 8)
           let current ← SZRLean.InstructionSysvar.currentInstructionIndex instructions
@@ -4545,7 +4585,7 @@ private def swapPool
     else pure false
   if hasPoolHook && (poolHookFlags &&& 1) != 0 && !nestedHookCaller then
     requirePoolHookCallback poolHookInstructions poolHookProgram pool global trader mintIn mintOut
-      poolHookExtraCount true 0 0
+      poolHookExtraCount true 0 0 programId
   -- EVM calls beforeSwap before _bookStep releases donations and synchronizes inner shares.
   prepareSwapAccounting pool innerIn innerOut inputHook outputHook indexIn indexOut now supply
     programId
@@ -4644,7 +4684,7 @@ private def swapPool
   emitSwapEvent pool trader mintIn mintOut quoteAmountIn quoteAmountOut quotePaidFee
   if hasPoolHook && (poolHookFlags &&& 2) != 0 && !nestedHookCaller then
     requirePoolHookCallback poolHookInstructions poolHookProgram pool global trader mintIn mintOut
-      poolHookExtraCount false quoteAmountIn quoteAmountOut
+      poolHookExtraCount false quoteAmountIn quoteAmountOut programId
 
 /-! ## LeanAMM V2 position staking (opcodes 25–28)
 
