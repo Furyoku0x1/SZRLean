@@ -12,7 +12,8 @@ finalizes if the soft cap was met: every committed share and the `pool` tokens o
 pool (share = side A, token = side B, 1% fee), its liquidity is locked for good and the position
 NFT (fee rights) goes to the creator. Contributors then claim `sale × committed / raised` tokens.
 If the soft cap is missed, or nobody finalizes before `end + grace`, contributors take their
-shares back and the creator takes the tokens back.
+shares back and the creator takes the tokens back. Zap (op 6) lets a buyer pay in USDC or wSOL:
+it buys the shares on a LeanAMM V2 share pool and commits them in the same instruction.
 
 Finalize refuses an AMM share vault that is not a registered index venue (its index fees would
 be stranded). Registration needs the Global manager's signature, so the finalize transaction
@@ -273,21 +274,9 @@ private def announce (n : UInt64) (ix : Ptr) (len : UInt64) (programId : Ptr) : 
   storeU64 d oPool pool
   storeU64 d oRaised 0
 
-/-! ## 1 Contribute
-Data `[1, amount u64]`. Accounts: contributor (S,W), launch (W), receipt (W), contributor's share
-account (W), share mint, share vault (W), share token program, System program, then the share
-mint's transfer-hook accounts (contributor account → vault). -/
-private def contribute (n : UInt64) (ix : Ptr) (len : UInt64) (programId : Ptr) : SolanaM Unit := do
-  SolanaM.require (n >= 8) Err.notEnoughAccountKeys
-  SolanaM.require (len == 9) Err.invalidInstructionData
-  let wallet ← acct 0
-  let launch ← acct 1
-  let receipt ← acct 2
-  let source ← acct 3
-  let shareMint ← acct 4
-  let vault ← acct 5
-  let shareProg ← acct 6
-  let system ← acct 7
+/-- The sale is open now, and these are its share mint and vault. -/
+private def openSale (wallet launch shareMint vault shareProg : AccountView) (programId : Ptr) :
+    SolanaM Unit := do
   SolanaM.require (← AccountView.isSigner wallet) Err.missingRequiredSignature
   loadLaunch launch programId stOpen
   SolanaM.require (← AccountView.isWritable launch) Err.invalidAccountData
@@ -297,20 +286,40 @@ private def contribute (n : UInt64) (ix : Ptr) (len : UInt64) (programId : Ptr) 
   let t ← now
   SolanaM.require (t >= (← AccountView.readDataU64 launch oStart) &&
     t < (← AccountView.readDataU64 launch oEnd)) eTime
-  let amount ← loadU64 ix 1
+
+/-- Move `amount` shares from the wallet's account to the vault and book what arrived. The share
+hook's accounts are instruction accounts `hookFrom ..< hookFrom + hookCount`. -/
+private def commit (wallet launch receipt source shareMint vault shareProg system : AccountView)
+    (amount hookFrom hookCount : UInt64) (programId : Ptr) : SolanaM Unit := do
   SolanaM.require (amount > 0) eParams
   openReceipt system wallet launch receipt programId
   let before ← AccountView.readDataU64 vault 64
   let ex ← stackAlloc 64
-  extras ex 8 (n - 8)
+  extras ex hookFrom hookCount
   SZRLean.Program.transferCheckedWithExtras shareProg source shareMint vault wallet amount
-    (← AccountView.readDataU8 launch oShareDec) ex (n - 8) 0
+    (← AccountView.readDataU8 launch oShareDec) ex hookCount 0
   -- Credit what arrived, not what was asked.
   let got ← checkedSub64 (← AccountView.readDataU64 vault 64) before
   let raised ← checkedAdd64 (← AccountView.readDataU64 launch oRaised) got
   SolanaM.require (raised <= (← AccountView.readDataU64 launch oHard)) eCap
   AccountView.writeDataU64 launch oRaised raised
   AccountView.writeDataU64 receipt 0 (← checkedAdd64 (← AccountView.readDataU64 receipt 0) got)
+
+/-! ## 1 Contribute
+Data `[1, amount u64]`. Accounts: contributor (S,W), launch (W), receipt (W), contributor's share
+account (W), share mint, share vault (W), share token program, System program, then the share
+mint's transfer-hook accounts (contributor account → vault). -/
+private def contribute (n : UInt64) (ix : Ptr) (len : UInt64) (programId : Ptr) : SolanaM Unit := do
+  SolanaM.require (n >= 8) Err.notEnoughAccountKeys
+  SolanaM.require (len == 9) Err.invalidInstructionData
+  let wallet ← acct 0
+  let launch ← acct 1
+  let shareMint ← acct 4
+  let vault ← acct 5
+  let shareProg ← acct 6
+  openSale wallet launch shareMint vault shareProg programId
+  commit wallet launch (← acct 2) (← acct 3) shareMint vault shareProg (← acct 7) (← loadU64 ix 1)
+    8 (n - 8) programId
 
 /-- One CPI signed by the launch authority: `count` accounts from `accs` (AccountView array) with
 `flags` bytes (bit 0 writable, bit 1 signer). -/
@@ -360,6 +369,30 @@ private def push (accs flags : Ptr) (i : UInt64) (a : AccountView) (f : UInt8) :
   storeU64 accs (i * 8) a
   storeU8 flags i f
 
+/-- Instruction accounts `from ..< from + count` into CPI slots `dst ..`, keeping each one's
+writability (never its signature). -/
+private def pushAccts (accs flags : Ptr) (dst fromIdx i count fuel : UInt64) : SolanaM Unit := do
+  if h : fuel = 0 then return ()
+  if i >= count then return ()
+  let a ← acct (fromIdx + i)
+  push accs flags (dst + i) a (if (← AccountView.isWritable a) then 1 else 0)
+  pushAccts accs flags dst fromIdx (i + 1) count (fuel - 1)
+termination_by fuel.toNat
+decreasing_by
+  have h1 : (1 : UInt64).toNat = 1 := rfl
+  have hpos : 0 < fuel.toNat := by
+    have hne : fuel.toNat ≠ 0 := fun hz => h (UInt64.toNat_inj.mp (by rw [hz]; rfl))
+    omega
+  change (fuel - 1).toNat < fuel.toNat
+  rw [UInt64.toNat_sub_of_le, h1]
+  · omega
+  · exact UInt64.le_iff_toNat_le.mpr (by rw [h1]; omega)
+
+private def requireAmm (amm : AccountView) : SolanaM Unit := do
+  let k := key amm
+  SolanaM.require ((← loadU64 k 0) == amm0 && (← loadU64 k 8) == amm1 &&
+    (← loadU64 k 16) == amm2 && (← loadU64 k 24) == amm3) Err.incorrectProgramId
+
 /-- LeanAMM V2 CreatePool: share (A) / token (B), all raised shares and the pool tokens. -/
 @[noinline] private def createAmmPool (amm launch auth shareMint tokenMint shareVault tokenVault
     shareProg tokenProg spl pool ammAuth vaultA vaultB position nft nftHeld : AccountView)
@@ -388,26 +421,8 @@ private def push (accs flags : Ptr) (i : UInt64) (a : AccountView) (f : UInt8) :
   push accs flags 12 spl 0
   push accs flags 13 shareProg 0
   push accs flags 14 tokenProg 0
-  pushHooks accs flags 0 hookCount hookCount
+  pushAccts accs flags 15 19 0 hookCount hookCount
   invokeAuth amm launch accs flags (15 + hookCount) data 96
-where
-  -- Hook accounts are the finalize instruction's accounts from 19 on, with their own privileges.
-  pushHooks (accs flags : Ptr) (i count fuel : UInt64) : SolanaM Unit := do
-    if h : fuel = 0 then return ()
-    if i >= count then return ()
-    let a ← acct (19 + i)
-    push accs flags (15 + i) a (if (← AccountView.isWritable a) then 1 else 0)
-    pushHooks accs flags (i + 1) count (fuel - 1)
-  termination_by fuel.toNat
-  decreasing_by
-    have h1 : (1 : UInt64).toNat = 1 := rfl
-    have hpos : 0 < fuel.toNat := by
-      have hne : fuel.toNat ≠ 0 := fun hz => h (UInt64.toNat_inj.mp (by rw [hz]; rfl))
-      omega
-    change (fuel - 1).toNat < fuel.toNat
-    rw [UInt64.toNat_sub_of_le, h1]
-    · omega
-    · exact UInt64.le_iff_toNat_le.mpr (by rw [h1]; omega)
 
 /-- LeanAMM V2 op 5: lock `liq` of the position for good. -/
 @[noinline] private def lockAll (amm launch auth pool position nftHeld : AccountView) (liq : UInt64) :
@@ -423,6 +438,63 @@ where
   push accs flags 2 position 1
   push accs flags 3 nftHeld 0
   invokeAuth amm launch accs flags 4 data 49
+
+/-! ## 6 Zap
+Data `[6, direction, amountIn u64, minShares u64, swapHooks u8, commitHooks u8]` (20 bytes).
+Accounts: contribute's first 8, then LeanAMM V2, AMM pool (W), AMM authority, input mint, AMM input
+vault (W), AMM share vault (W), the wallet's input token account (W), input token program, then
+`swapHooks` share-hook accounts (AMM share vault → wallet share account) and `commitHooks` (wallet
+share account → launch vault).
+
+Swaps `amountIn` of a hookless input token (USDC, wSOL) for at least `minShares` on any LeanAMM V2
+pool of the launch's share (`direction` is LeanAMM's: 0 A→B, 1 B→A) and commits every share
+bought, up to what the hard cap still takes; the rest stays in the wallet. SOL is wrapped by the
+client in the same transaction. -/
+private def zap (n : UInt64) (ix : Ptr) (len : UInt64) (programId : Ptr) : SolanaM Unit := do
+  SolanaM.require (len == 20) Err.invalidInstructionData
+  let swapHooks := (← loadU8 ix 18).toUInt64
+  let commitHooks := (← loadU8 ix 19).toUInt64
+  SolanaM.require (swapHooks <= maxExtras && commitHooks <= maxExtras &&
+    n == 16 + swapHooks + commitHooks) Err.notEnoughAccountKeys
+  let wallet ← acct 0
+  let launch ← acct 1
+  let source ← acct 3
+  let shareMint ← acct 4
+  let vault ← acct 5
+  let shareProg ← acct 6
+  let amm ← acct 8
+  let mintIn ← acct 11
+  openSale wallet launch shareMint vault shareProg programId
+  requireAmm amm
+  SolanaM.require (!(← pubkeyEq (key mintIn) (key shareMint))) eParams
+  let before ← AccountView.readDataU64 source 64
+  let accs ← stackAlloc (8 * 19)
+  let flags ← stackAlloc 24
+  let data ← stackAlloc 24
+  zeroWords data 0 3
+  storeU8 data 0 3
+  storeU8 data 1 (← loadU8 ix 1)
+  storeU64 data 2 (← loadU64 ix 2)
+  storeU64 data 10 (← loadU64 ix 10)
+  storeU8 data 19 swapHooks.toUInt8
+  push accs flags 0 wallet 3
+  push accs flags 1 (← acct 9) 1
+  push accs flags 2 (← acct 10) 0
+  push accs flags 3 mintIn 0
+  push accs flags 4 shareMint 0
+  push accs flags 5 (← acct 12) 1
+  push accs flags 6 (← acct 13) 1
+  push accs flags 7 (← acct 14) 1
+  push accs flags 8 source 1
+  push accs flags 9 (← acct 15) 0
+  push accs flags 10 shareProg 0
+  pushAccts accs flags 11 16 0 swapHooks swapHooks
+  invokeAuth amm launch accs flags (11 + swapHooks) data 20
+  let bought ← checkedSub64 (← AccountView.readDataU64 source 64) before
+  let room ← checkedSub64 (← AccountView.readDataU64 launch oHard)
+    (← AccountView.readDataU64 launch oRaised)
+  commit wallet launch (← acct 2) source shareMint vault shareProg (← acct 7)
+    (if bought < room then bought else room) (16 + swapHooks) commitHooks programId
 
 /-! ## 2 Finalize
 Data `[2, ammAuthBump]`. Accounts: payer (S), launch (W), authority, share mint, token mint, share
@@ -459,9 +531,8 @@ private def finalize (n : UInt64) (ix : Ptr) (len : UInt64) (programId : Ptr) : 
   requireKeyAt tokenMint (field launch oTokenMint)
   requireKeyAt shareVault (field launch oShareVault)
   requireKeyAt tokenVault (field launch oTokenVault)
+  requireAmm amm
   let k := key amm
-  SolanaM.require ((← loadU64 k 0) == amm0 && (← loadU64 k 8) == amm1 &&
-    (← loadU64 k 16) == amm2 && (← loadU64 k 24) == amm3) Err.incorrectProgramId
   checkTokenProg spl
   SolanaM.require (← pubkeyEq (key shareProg) (AccountView.ownerPtr shareMint)) Err.incorrectProgramId
   SolanaM.require (← pubkeyEq (key tokenProg) (AccountView.ownerPtr tokenMint)) Err.incorrectProgramId
@@ -599,6 +670,7 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
   else if op == 3 then claim n ix.len programId
   else if op == 4 then refund n ix.len programId
   else if op == 5 then reclaim n ix.len programId
+  else if op == 6 then zap n ix.ptr ix.len programId
   else SolanaM.fail Err.invalidInstructionData
 
 end SZRLean.Launcher
