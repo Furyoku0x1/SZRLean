@@ -29,10 +29,10 @@ Largest measured costs (limits are 1.4M CU and 64 locked accounts):
 
 | Operation | CU | Accounts |
 | --- | ---: | ---: |
-| start, max nested pool | 951k | 52 |
-| start, 8 tokens | 913k | 44 |
-| route, 8 steps | 552k | 57 |
-| swap | 56k | 15 |
+| start, max nested pool | 170k | 52 |
+| start, 8 tokens | 157–167k | 43 |
+| route, 8 steps (70/30 weights) | 174k | 57 |
+| swap | 14–27k | 15 |
 
 Transactions wider than ~5 tokens or ~3 route steps must be sent as v0 transactions with an
 address lookup table.

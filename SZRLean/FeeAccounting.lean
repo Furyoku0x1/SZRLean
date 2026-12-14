@@ -71,7 +71,7 @@ def unreleased (pool : AccountView) (index now : UInt64) : SolanaM UInt64 := do
     (SZRLean.AccountLayout.Pool.donationEndOffset index.toNat).toUInt64
   if now >= releaseEnd then return 0
   SolanaM.require (now >= last && releaseEnd > last) Err.invalidAccountData
-  let due ← LeanSVM.Math.mulDiv64 amount (now - last) (releaseEnd - last)
+  let due ← SZRLean.U256.mulDiv64 amount (now - last) (releaseEnd - last)
   return amount - due
 
 def release (pool : AccountView) (index now supply : UInt64) : SolanaM Unit := do
@@ -84,7 +84,7 @@ def release (pool : AccountView) (index now supply : UInt64) : SolanaM Unit := d
     (SZRLean.AccountLayout.Pool.donationEndOffset index.toNat).toUInt64
   SolanaM.require (now >= last && releaseEnd > last) Err.invalidAccountData
   let due ← if now >= releaseEnd then pure amount else
-    LeanSVM.Math.mulDiv64 amount (now - last) (releaseEnd - last)
+    SZRLean.U256.mulDiv64 amount (now - last) (releaseEnd - last)
   if due == 0 then return
   AccountView.writeDataU64 pool amountOffset.toUInt64 (amount - due)
   AccountView.writeDataU64 pool

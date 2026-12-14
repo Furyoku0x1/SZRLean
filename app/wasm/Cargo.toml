@@ -1,0 +1,21 @@
+[package]
+name = "szr-wasm"
+version = "0.1.0"
+edition = "2021"
+
+# The browser bridge to `client/`: one JSON-in/JSON-out export, no wasm-bindgen.
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+szrlean-client = { path = "../../client" }
+solana-pubkey = "4.3.0"
+solana-instruction = "4.0.0"
+serde_json = "1"
+base64 = "0.22"
+
+[profile.release]
+opt-level = "s"
+lto = true
+
+[workspace]

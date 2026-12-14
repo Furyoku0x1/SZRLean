@@ -23,8 +23,10 @@ open LeanSVM
 namespace SZRLean.Accounts
 
 def tableBase : Ptr := 0x300000000
-/-- 32 KiB heap / 8 bytes, less the count word. -/
-def maxAccounts : UInt64 := 4095
+/-- The route net-settlement buffer (2,952 bytes, then the route's clock reading) takes the heap from 0x7000 up. -/
+def routeNetBase : Ptr := tableBase + 0x7000
+/-- 28 KiB of table / 8 bytes, less the count word. -/
+def maxAccounts : UInt64 := 3583
 
 private def fill (cursor : AccountView) (index n fuel : UInt64) : SolanaM Unit := do
   if h : fuel = 0 then return ()

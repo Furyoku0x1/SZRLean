@@ -1,0 +1,6 @@
+node_modules/
+dist/
+wasm/target/
+public/szr.wasm
+public/localnet.json
+.localnet/

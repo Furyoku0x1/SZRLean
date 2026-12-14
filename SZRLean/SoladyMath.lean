@@ -30,105 +30,6 @@ private def log2UInt64 (value : UInt64) : UInt64 := Id.run do
   if v2 >= ((1 : UInt64) <<< 1) then return b2 + 1
   return b2
 
-/-- Compute Solady `lnWad` exactly for a positive u64 input, writing a signed 256-bit result. -/
-def lnWadU64Into (input : UInt64) (out : Ptr) : SolanaM Unit := do
-  SolanaM.require (input > 0) Err.invalidArgument
-  let base ← stackAlloc 32
-  let x ← stackAlloc 32
-  let p ← stackAlloc 32
-  let q ← stackAlloc 32
-  let temp ← stackAlloc 32
-  let constant ← stackAlloc 32
-  CPI.zeroWords base 0 4
-  rawStoreU64 base input
-  let log2 := log2UInt64 input
-  SZRLean.U256.shiftLeftU256Into base x (96 - log2)
-
-  -- Solady's numerator polynomial.
-  storeLimbs constant 4_888_844_647_271_231_096 177_445_160_325 0 0
-  SZRLean.U256.addWrapInto x constant p
-  SZRLean.U256.mulWrapInto p x temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp p 96
-  storeLimbs constant 13_722_888_491_643_914_388 1_345_937_092_346 0 0
-  SZRLean.U256.addWrapInto p constant temp
-  SZRLean.U256.copyU256 temp p
-  SZRLean.U256.mulWrapInto p x temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp p 96
-  storeLimbs constant 10_678_604_579_903_613_857 2_355_780_811_621 0 0
-  SZRLean.U256.addWrapInto p constant temp
-  SZRLean.U256.copyU256 temp p
-  SZRLean.U256.mulWrapInto p x temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp p 96
-  storeLimbs constant 7_719_155_103_063_290_935 602_356_115_802 0 0
-  SZRLean.U256.subtractWrapInto p constant temp
-  SZRLean.U256.copyU256 temp p
-  SZRLean.U256.mulWrapInto p x temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp p 96
-  storeLimbs constant 12_418_243_842_072_731_793 2_440_740_191_729 0 0
-  SZRLean.U256.subtractWrapInto p constant temp
-  SZRLean.U256.copyU256 temp p
-  SZRLean.U256.mulWrapInto p x temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp p 96
-  storeLimbs constant 12_870_198_306_019_084_238 797_255_784_468 0 0
-  SZRLean.U256.subtractWrapInto p constant temp
-  SZRLean.U256.copyU256 temp p
-  SZRLean.U256.mulWrapInto p x temp
-  storeLimbs constant 0 16_653_933_645_282_672_640 671_160_060_145_671_088 10
-  SZRLean.U256.subtractWrapInto temp constant p
-
-  -- Solady's denominator polynomial.
-  storeLimbs constant 13_501_653_466_868_644_400 302_114_845_371 0 0
-  SZRLean.U256.addWrapInto x constant q
-  SZRLean.U256.mulWrapInto x q temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp q 96
-  storeLimbs constant 15_396_857_313_312_465_774 3_886_586_950_674 0 0
-  SZRLean.U256.addWrapInto q constant temp
-  SZRLean.U256.copyU256 temp q
-  SZRLean.U256.mulWrapInto x q temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp q 96
-  storeLimbs constant 2_015_734_598_288_473_548 15_365_694_620_163 0 0
-  SZRLean.U256.addWrapInto q constant temp
-  SZRLean.U256.copyU256 temp q
-  SZRLean.U256.mulWrapInto x q temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp q 96
-  storeLimbs constant 15_677_912_927_235_416_593 21_775_479_119_185 0 0
-  SZRLean.U256.addWrapInto q constant temp
-  SZRLean.U256.copyU256 temp q
-  SZRLean.U256.mulWrapInto x q temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp q 96
-  storeLimbs constant 17_835_278_202_621_563_182 11_061_489_050_590 0 0
-  SZRLean.U256.addWrapInto q constant temp
-  SZRLean.U256.copyU256 temp q
-  SZRLean.U256.mulWrapInto x q temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp q 96
-  storeLimbs constant 9_922_876_465_348_103_746 1_726_803_362_762 0 0
-  SZRLean.U256.addWrapInto q constant temp
-  SZRLean.U256.copyU256 temp q
-  SZRLean.U256.mulWrapInto x q temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp q 96
-  storeLimbs constant 6_082_387_026_812_904_743 49_300_297_527 0 0
-  SZRLean.U256.addWrapInto q constant temp
-  SZRLean.U256.copyU256 temp q
-
-  -- Divide the polynomials and apply Solady's exact WAD conversion.
-  SZRLean.U256.signedDivTruncInto p q temp
-  SZRLean.U256.copyU256 temp p
-  storeLimbs constant 6_696_670_060_420_420_870 15_753_826_755_151_634_833 4_928 0
-  SZRLean.U256.mulWrapInto p constant temp
-  if log2 >= 96 then
-    storeLimbs q (log2 - 96) 0 0 0
-  else
-    storeLimbs q (0 - (96 - log2)) 0xFFFFFFFFFFFFFFFF 0xFFFFFFFFFFFFFFFF
-      0xFFFFFFFFFFFFFFFF
-  storeLimbs constant 15_565_476_582_146_962_099 8_508_605_878_662_066_247
-    12_940_911_783_117_004_858 2_644_146_654_357
-  SZRLean.U256.mulWrapInto q constant p
-  SZRLean.U256.addWrapInto temp p q
-  storeLimbs constant 16_718_079_191_102_669_444 3_848_919_035_412_515_418
-    8_176_266_154_714_820_771 95_732_107_772_300
-  SZRLean.U256.addWrapInto q constant temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp out 174
-
 private def log2U256 (value : Ptr) : SolanaM UInt64 := do
   let limb3 ← rawLoadU64 (value + 24)
   if limb3 != 0 then return 192 + log2UInt64 limb3
@@ -159,70 +60,35 @@ def lnWadU256Into (input out : Ptr) : SolanaM Unit := do
     SZRLean.U256.shiftLeftU256Into input x (96 - log2)
 
   -- Solady's numerator polynomial.
-  storeLimbs constant 4_888_844_647_271_231_096 177_445_160_325 0 0
-  SZRLean.U256.addWrapInto x constant p
-  SZRLean.U256.mulWrapInto p x temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp p 96
-  storeLimbs constant 13_722_888_491_643_914_388 1_345_937_092_346 0 0
-  SZRLean.U256.addWrapInto p constant temp
-  SZRLean.U256.copyU256 temp p
-  SZRLean.U256.mulWrapInto p x temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp p 96
-  storeLimbs constant 10_678_604_579_903_613_857 2_355_780_811_621 0 0
-  SZRLean.U256.addWrapInto p constant temp
-  SZRLean.U256.copyU256 temp p
-  SZRLean.U256.mulWrapInto p x temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp p 96
-  storeLimbs constant 7_719_155_103_063_290_935 602_356_115_802 0 0
-  SZRLean.U256.subtractWrapInto p constant temp
-  SZRLean.U256.copyU256 temp p
-  SZRLean.U256.mulWrapInto p x temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp p 96
-  storeLimbs constant 12_418_243_842_072_731_793 2_440_740_191_729 0 0
-  SZRLean.U256.subtractWrapInto p constant temp
-  SZRLean.U256.copyU256 temp p
-  SZRLean.U256.mulWrapInto p x temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp p 96
-  storeLimbs constant 12_870_198_306_019_084_238 797_255_784_468 0 0
-  SZRLean.U256.subtractWrapInto p constant temp
-  SZRLean.U256.copyU256 temp p
-  SZRLean.U256.mulWrapInto p x temp
+  SZRLean.U256.addConst128Into x p 4_888_844_647_271_231_096 177_445_160_325
+  SZRLean.U256.mulSar96Into x p p
+  SZRLean.U256.addConst128Into p p 13_722_888_491_643_914_388 1_345_937_092_346
+  SZRLean.U256.mulSar96Into x p p
+  SZRLean.U256.addConst128Into p p 10_678_604_579_903_613_857 2_355_780_811_621
+  SZRLean.U256.mulSar96Into x p p
+  SZRLean.U256.subConst128Into p p 7_719_155_103_063_290_935 602_356_115_802
+  SZRLean.U256.mulSar96Into x p p
+  SZRLean.U256.subConst128Into p p 12_418_243_842_072_731_793 2_440_740_191_729
+  SZRLean.U256.mulSar96Into x p p
+  SZRLean.U256.subConst128Into p p 12_870_198_306_019_084_238 797_255_784_468
+  SZRLean.U256.mulWrapInto x p temp
   storeLimbs constant 0 16_653_933_645_282_672_640 671_160_060_145_671_088 10
   SZRLean.U256.subtractWrapInto temp constant p
 
   -- Solady's denominator polynomial.
-  storeLimbs constant 13_501_653_466_868_644_400 302_114_845_371 0 0
-  SZRLean.U256.addWrapInto x constant q
-  SZRLean.U256.mulWrapInto x q temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp q 96
-  storeLimbs constant 15_396_857_313_312_465_774 3_886_586_950_674 0 0
-  SZRLean.U256.addWrapInto q constant temp
-  SZRLean.U256.copyU256 temp q
-  SZRLean.U256.mulWrapInto x q temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp q 96
-  storeLimbs constant 2_015_734_598_288_473_548 15_365_694_620_163 0 0
-  SZRLean.U256.addWrapInto q constant temp
-  SZRLean.U256.copyU256 temp q
-  SZRLean.U256.mulWrapInto x q temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp q 96
-  storeLimbs constant 15_677_912_927_235_416_593 21_775_479_119_185 0 0
-  SZRLean.U256.addWrapInto q constant temp
-  SZRLean.U256.copyU256 temp q
-  SZRLean.U256.mulWrapInto x q temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp q 96
-  storeLimbs constant 17_835_278_202_621_563_182 11_061_489_050_590 0 0
-  SZRLean.U256.addWrapInto q constant temp
-  SZRLean.U256.copyU256 temp q
-  SZRLean.U256.mulWrapInto x q temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp q 96
-  storeLimbs constant 9_922_876_465_348_103_746 1_726_803_362_762 0 0
-  SZRLean.U256.addWrapInto q constant temp
-  SZRLean.U256.copyU256 temp q
-  SZRLean.U256.mulWrapInto x q temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp q 96
-  storeLimbs constant 6_082_387_026_812_904_743 49_300_297_527 0 0
-  SZRLean.U256.addWrapInto q constant temp
-  SZRLean.U256.copyU256 temp q
+  SZRLean.U256.addConst128Into x q 13_501_653_466_868_644_400 302_114_845_371
+  SZRLean.U256.mulSar96Into x q q
+  SZRLean.U256.addConst128Into q q 15_396_857_313_312_465_774 3_886_586_950_674
+  SZRLean.U256.mulSar96Into x q q
+  SZRLean.U256.addConst128Into q q 2_015_734_598_288_473_548 15_365_694_620_163
+  SZRLean.U256.mulSar96Into x q q
+  SZRLean.U256.addConst128Into q q 15_677_912_927_235_416_593 21_775_479_119_185
+  SZRLean.U256.mulSar96Into x q q
+  SZRLean.U256.addConst128Into q q 17_835_278_202_621_563_182 11_061_489_050_590
+  SZRLean.U256.mulSar96Into x q q
+  SZRLean.U256.addConst128Into q q 9_922_876_465_348_103_746 1_726_803_362_762
+  SZRLean.U256.mulSar96Into x q q
+  SZRLean.U256.addConst128Into q q 6_082_387_026_812_904_743 49_300_297_527
 
   -- Divide the polynomials and apply Solady's exact WAD conversion.
   SZRLean.U256.signedDivTruncInto p q temp
@@ -242,6 +108,13 @@ def lnWadU256Into (input out : Ptr) : SolanaM Unit := do
     8_176_266_154_714_820_771 95_732_107_772_300
   SZRLean.U256.addWrapInto q constant temp
   SZRLean.U256.shiftRightArithmeticU256Into temp out 174
+
+/-- Compute Solady `lnWad` exactly for a positive u64 input, writing a signed 256-bit result. -/
+def lnWadU64Into (input : UInt64) (out : Ptr) : SolanaM Unit := do
+  let base ← stackAlloc 32
+  CPI.zeroWords base 0 4
+  rawStoreU64 base input
+  lnWadU256Into base out
 
 /-- Compute Solady `expWad` for a signed 256-bit input. -/
 def expWadInto (input out : Ptr) : SolanaM Unit := do
@@ -282,61 +155,36 @@ def expWadInto (input out : Ptr) : SolanaM Unit := do
   SZRLean.U256.shiftLeftU256Into x0 temp 96
   storeLimbs constant 15_118_436_252_839_555_992 2_977_044_471 0 0
   SZRLean.U256.signedDivTruncInto temp constant q
-  storeLimbs constant 0 2_147_483_648 0 0
-  SZRLean.U256.addWrapInto q constant temp
+  SZRLean.U256.addConst128Into q temp 0 2_147_483_648
   SZRLean.U256.shiftRightArithmeticU256Into temp k 96
   storeLimbs constant 15_118_436_252_839_555_992 2_977_044_471 0 0
   SZRLean.U256.mulWrapInto k constant p
   SZRLean.U256.subtractWrapInto x0 p x
 
   -- Solady's numerator polynomial.
-  storeLimbs constant 4_021_714_997_422_814_800 72_987_764_733 0 0
-  SZRLean.U256.addWrapInto x constant y
-  SZRLean.U256.mulWrapInto y x temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp y 96
-  storeLimbs constant 15_103_936_341_470_079_466 3_098_401_593_211 0 0
-  SZRLean.U256.addWrapInto y constant temp
-  SZRLean.U256.copyU256 temp y
+  SZRLean.U256.addConst128Into x y 4_021_714_997_422_814_800 72_987_764_733
+  SZRLean.U256.mulSar96Into y x y
+  SZRLean.U256.addConst128Into y y 15_103_936_341_470_079_466 3_098_401_593_211
   SZRLean.U256.addWrapInto y x temp
-  storeLimbs constant 10_850_458_028_954_966_636 5_106_676_214_411 0 0
-  SZRLean.U256.subtractWrapInto temp constant p
-  SZRLean.U256.mulWrapInto p y temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp p 96
-  storeLimbs constant 11_323_734_702_077_600_848 1_556_861_282_905_762 0 0
-  SZRLean.U256.addWrapInto p constant temp
-  SZRLean.U256.copyU256 temp p
-  SZRLean.U256.mulWrapInto p x temp
+  SZRLean.U256.subConst128Into temp p 10_850_458_028_954_966_636 5_106_676_214_411
+  SZRLean.U256.mulSar96Into p y p
+  SZRLean.U256.addConst128Into p p 11_323_734_702_077_600_848 1_556_861_282_905_762
+  SZRLean.U256.mulWrapInto x p temp
   storeLimbs constant 0 4_263_963_662_256_963_584 16_986_032_210_076_971_448 55_349
   SZRLean.U256.addWrapInto temp constant p
 
   -- Solady's denominator polynomial.
-  storeLimbs constant 12_887_555_761_442_761_468 154_823_495_327 0 0
-  SZRLean.U256.subtractWrapInto x constant q
-  SZRLean.U256.mulWrapInto q x temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp q 96
-  storeLimbs constant 14_438_380_032_906_984_665 2_711_622_357_455 0 0
-  SZRLean.U256.addWrapInto q constant temp
-  SZRLean.U256.copyU256 temp q
-  SZRLean.U256.mulWrapInto q x temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp q 96
-  storeLimbs constant 7_660_730_384_882_190_788 28_939_797_259_087 0 0
-  SZRLean.U256.subtractWrapInto q constant temp
-  SZRLean.U256.copyU256 temp q
-  SZRLean.U256.mulWrapInto q x temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp q 96
-  storeLimbs constant 14_958_195_001_563_919_525 195_419_703_473_219 0 0
-  SZRLean.U256.addWrapInto q constant temp
-  SZRLean.U256.copyU256 temp q
-  SZRLean.U256.mulWrapInto q x temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp q 96
-  storeLimbs constant 5_884_290_600_356_364_053 781_905_387_190_095 0 0
-  SZRLean.U256.subtractWrapInto q constant temp
-  SZRLean.U256.copyU256 temp q
-  SZRLean.U256.mulWrapInto q x temp
-  SZRLean.U256.shiftRightArithmeticU256Into temp q 96
-  storeLimbs constant 5_163_562_563_322_150_231 1_433_813_381_519_787 0 0
-  SZRLean.U256.addWrapInto q constant temp
-  SZRLean.U256.copyU256 temp q
+  SZRLean.U256.subConst128Into x q 12_887_555_761_442_761_468 154_823_495_327
+  SZRLean.U256.mulSar96Into q x q
+  SZRLean.U256.addConst128Into q q 14_438_380_032_906_984_665 2_711_622_357_455
+  SZRLean.U256.mulSar96Into q x q
+  SZRLean.U256.subConst128Into q q 7_660_730_384_882_190_788 28_939_797_259_087
+  SZRLean.U256.mulSar96Into q x q
+  SZRLean.U256.addConst128Into q q 14_958_195_001_563_919_525 195_419_703_473_219
+  SZRLean.U256.mulSar96Into q x q
+  SZRLean.U256.subConst128Into q q 5_884_290_600_356_364_053 781_905_387_190_095
+  SZRLean.U256.mulSar96Into q x q
+  SZRLean.U256.addConst128Into q q 5_163_562_563_322_150_231 1_433_813_381_519_787
 
   -- Divide the polynomials, apply the scale, and undo range reduction.
   SZRLean.U256.signedDivTruncInto p q temp
@@ -370,7 +218,7 @@ def powWadU256WeightInto (base : Ptr) (weight : UInt64) (out : Ptr) : SolanaM Un
   lnWadU256Into base logarithm
   CPI.zeroWords weightValue 0 4
   rawStoreU64 weightValue weight
-  SZRLean.U256.mulWrapInto logarithm weightValue product
+  SZRLean.U256.mulWrapInto weightValue logarithm product
   CPI.zeroWords denominator 0 4
   rawStoreU64 denominator 1_000_000_000_000_000_000
   SZRLean.U256.signedDivTruncInto product denominator poweredExponent

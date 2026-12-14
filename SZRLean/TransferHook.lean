@@ -136,28 +136,36 @@ def transferring (account : AccountView) : SolanaM Bool := do
   SolanaM.require ((← AccountView.readDataU8 account 165) == 2) errInvalid
   findTransferring account 166 16
 
-/-- Requires `account` to be the canonical PDA of `[tag, keySeed]`; returns its bump. -/
-private def checkFoundProgramAddress
-    (account : AccountView) (tag : UInt32) (keySeed : Ptr) (programId : Ptr) : SolanaM UInt8 := do
-  let tagBytes ← stackAlloc 4
-  let seeds ← stackAlloc 32
-  let address ← stackAlloc 32
-  let canonicalBump ← stackAlloc 8
-  storeU32 tagBytes 0 tag
-  storeU64 seeds 0 tagBytes
-  storeU64 seeds 8 4
-  storeU64 seeds 16 keySeed
-  storeU64 seeds 24 32
-  let status ← LeanSVM.tryFindProgramAddress seeds 2 programId address canonicalBump
-  SolanaM.require (status == 0) Err.invalidSeeds
-  SolanaM.require (← pubkeyEq (AccountView.keyPtr account) address) Err.invalidSeeds
-  loadU8 canonicalBump 0
+/-- Write `sha256(tag ‖ seed ‖ bump ‖ programId ‖ "ProgramDerivedAddress")`, the address
+`create_program_address` returns for these seeds (without its off-curve check). -/
+def derivedKeyInto (tag : UInt32) (keySeed : Ptr) (bump : UInt8) (programId digest : Ptr) :
+    SolanaM Unit := do
+  let bytes ← stackAlloc 96
+  let slices ← stackAlloc 16
+  storeU32 bytes 0 tag
+  pubkeyCopy (bytes + 4) keySeed
+  storeU8 bytes 36 bump
+  pubkeyCopy (bytes + 37) programId
+  storeU64 bytes 69 0x446d6172676f7250 -- "ProgramD"
+  storeU64 bytes 77 0x6441646576697265 -- "erivedAd"
+  storeU32 bytes 85 0x73657264 -- "dres"
+  storeU8 bytes 89 0x73 -- "s"
+  storeU64 slices 0 bytes
+  storeU64 slices 8 90
+  SolanaM.require ((← sha256 slices 1 digest) == 0) Err.invalidSeeds
+
+/-- Requires `key` to be the program address of `[tag, keySeed, bump]`. No bump search: use it
+only for accounts this program owns, which are created at their canonical bump. -/
+def checkDerivedKey (key : Ptr) (tag : UInt32) (keySeed : Ptr) (bump : UInt8) (programId : Ptr) :
+    SolanaM Unit := do
+  let digest ← stackAlloc 32
+  derivedKeyInto tag keySeed bump programId digest
+  SolanaM.require (← pubkeyEq key digest) Err.invalidSeeds
 
 private def checkProgramAddress
     (account : AccountView) (tag : UInt32) (keySeed : Ptr) (bump : UInt8)
-    (programId : Ptr) : SolanaM Unit := do
-  SolanaM.require ((← checkFoundProgramAddress account tag keySeed programId) == bump)
-    Err.invalidSeeds
+    (programId : Ptr) : SolanaM Unit :=
+  checkDerivedKey (AccountView.keyPtr account) tag keySeed bump programId
 
 private def checkCanonicalProgramAddress
     (account : AccountView) (tag : UInt32) (keySeed : Ptr) (bump : UInt8)
@@ -166,36 +174,9 @@ private def checkCanonicalProgramAddress
 
 -- Writes into a caller buffer: a stackAlloc'd result would dangle once this returns.
 private def globalAuthorityKey (programId digest : Ptr) : SolanaM Unit := do
-  let bytes ← stackAlloc 90
-  let slices ← stackAlloc 16
-  storeU32 bytes 0 0x626f6c67
-  CPI.zeroWords (bytes + 4) 0 4
-  storeU8 bytes 36 255
-  pubkeyCopy (bytes + 37) programId
-  storeU8 bytes 69 0x50
-  storeU8 bytes 70 0x72
-  storeU8 bytes 71 0x6f
-  storeU8 bytes 72 0x67
-  storeU8 bytes 73 0x72
-  storeU8 bytes 74 0x61
-  storeU8 bytes 75 0x6d
-  storeU8 bytes 76 0x44
-  storeU8 bytes 77 0x65
-  storeU8 bytes 78 0x72
-  storeU8 bytes 79 0x69
-  storeU8 bytes 80 0x76
-  storeU8 bytes 81 0x65
-  storeU8 bytes 82 0x64
-  storeU8 bytes 83 0x41
-  storeU8 bytes 84 0x64
-  storeU8 bytes 85 0x64
-  storeU8 bytes 86 0x72
-  storeU8 bytes 87 0x65
-  storeU8 bytes 88 0x73
-  storeU8 bytes 89 0x73
-  storeU64 slices 0 bytes
-  storeU64 slices 8 90
-  SolanaM.require ((← sha256 slices 1 digest) == 0) Err.invalidSeeds
+  let seed ← stackAlloc 32
+  CPI.zeroWords seed 0 4
+  derivedKeyInto 0x626f6c67 seed 255 programId digest
 
 private def keyIsZero (key : Ptr) : SolanaM Bool := do
   return (← rawLoadU64 key) == 0 && (← rawLoadU64 (key + 8)) == 0 &&

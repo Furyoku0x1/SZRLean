@@ -1,0 +1,26 @@
+{
+  "name": "szr-index-app",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "wasm": "cargo build --release --target wasm32-unknown-unknown --manifest-path wasm/Cargo.toml && cp wasm/target/wasm32-unknown-unknown/release/szr_wasm.wasm public/szr.wasm",
+    "localnet": "node scripts/localnet.ts",
+    "e2e": "node scripts/e2e.ts",
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build"
+  },
+  "dependencies": {
+    "@solana/wallet-standard-features": "^1.5.0",
+    "@solana/web3.js": "1.99.0",
+    "@wallet-standard/app": "^1.1.1",
+    "@wallet-standard/base": "^1.1.1",
+    "@wallet-standard/features": "^1.1.1",
+    "@wallet-standard/wallet": "^1.1.1",
+    "buffer": "^6.0.3"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "5.9.3",
+    "vite": "7.3.1"
+  }
+}
