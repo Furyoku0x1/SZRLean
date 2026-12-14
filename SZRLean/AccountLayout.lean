@@ -90,7 +90,7 @@ namespace Holder
 def versionOffset : Nat := 0
 def feeCountOffset : Nat := 1
 def bumpOffset : Nat := 2
-def venueOffset : Nat := 3 -- 1: a venue (its moves carry no fees)
+def venueOffset : Nat := 3 -- 1: a venue (its moves carry no fees); 2: an escrow (moves in carry none)
 def poolKeyOffset : Nat := 8
 def tokenAccountKeyOffset : Nat := 40
 def feesOffset : Nat := 72

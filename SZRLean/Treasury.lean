@@ -34,7 +34,11 @@ def maxExtras : UInt64 := 13 -- a share of an index with 8 nested pools: 5 + 8
 private def loadTreasury (treasury : AccountView) (programId : Ptr) : SolanaM UInt8 := do
   SolanaM.require (← pubkeyEq (AccountView.ownerPtr treasury) programId) Err.illegalOwner
   SolanaM.require ((← AccountView.dataLen treasury) == size) Err.invalidAccountData
-  AccountView.readDataU8 treasury oBump
+  let bump ← AccountView.readDataU8 treasury oBump
+  let seed ← stackAlloc 32
+  CPI.zeroWords seed 0 4
+  SZRLean.TransferHook.checkDerivedKey (key treasury) tag seed bump programId
+  return bump
 
 private def requireAdmin (signer treasury : AccountView) (at_ : UInt64) : SolanaM Unit := do
   SolanaM.require (← AccountView.isSigner signer) Err.missingRequiredSignature

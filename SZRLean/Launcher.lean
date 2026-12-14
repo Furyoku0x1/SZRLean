@@ -12,7 +12,8 @@ finalizes if the soft cap was met: the committed shares (less 0.01%) and the `po
 LeanAMM V2 pool (share = side A, token = side B, 1% fee), its liquidity is locked for good and the
 position NFT (fee rights) goes to the creator. Contributors then claim `sale × committed / raised`
 tokens and the same fraction of the 0.01% kept back, which carries that fraction of every index fee
-the share vault earned in escrow (during the sale, and fees contributors' shares brought in).
+the share vault earned in escrow. The vault is an index escrow (index opcode 31, set at announce):
+shares committed leave the fees they had already earned with the contributor.
 If the soft cap is missed, or nobody finalizes before `end + grace`, contributors take their
 shares back and the creator takes the tokens back. Zap (op 6) lets a buyer pay in USDC or wSOL:
 it buys the shares on a LeanAMM V2 share pool and commits them in the same instruction. For any
@@ -26,7 +27,7 @@ because LeanAMM refuses to open on a vault that already holds dust and a vault a
 early can be dusted by anyone. Only the creator finalizes, and should stake the position NFT in
 the same transaction (a dust LP staked first would take every index fee until then).
 
-Launch record (256 bytes, a program-owned keypair account that signs announce):
+Launch record (264 bytes, a program-owned keypair account that signs announce):
   0 state (1 open, 2 finalized, 3 failed), 1 authority bump, 2 share decimals, 3 token decimals,
   8 creator, 40 share mint, 72 token mint, 104 share vault, 136 token vault, 168 AMM pool (once finalized),
   200 start, 208 end, 216 soft cap, 224 hard cap, 232 sale tokens, 240 pool tokens, 248 raised.
@@ -34,9 +35,9 @@ Authority PDA `["auth", launch]` owns both vaults. Receipt PDA `["rcpt", sha256(
 (56 bytes): committed shares u64 at 0, the marked share balance u64 at 8, armed flag at 16, the
 marked share account at 24.
 
-ponytail: the share escrow earns index fees as an ordinary holder during the sale and nothing
-here claims them (its owner is the authority PDA); add an authority-signed opcode-6 claim if the
-amounts matter.
+ponytail: fees the vault earns in escrow are shared by committed shares, not by time in escrow,
+so a late committer gets a slice of the sale-period yield (refunds included); weight by time if
+that yield ever matters. Nothing here claims them directly (the owner is the authority PDA).
 -/
 
 open LeanSVM
@@ -230,12 +231,60 @@ private def payTokens (tokenProg vault mint dest auth launch : AccountView) (amo
     (← AccountView.readDataU8 launch oTokenDec) tagAuth (key launch)
     (← AccountView.readDataU8 launch oBump)
 
+/-- One CPI signed by the launch authority: `count` accounts from `accs` (AccountView array) with
+`flags` bytes (bit 0 writable, bit 1 signer). -/
+@[noinline] private def invokeAuth (prog launch : AccountView) (accs flags count data dataLen : UInt64) :
+    SolanaM Unit := do
+  let buf ← stackAlloc 1984
+  let metas := buf + 40
+  let infos := buf + 40 + 24 * 16
+  let sbuf := buf + 40 + 24 * 16 + 24 * 56
+  writeMetas metas infos accs flags 0 count count
+  writeInstruction buf (key prog) metas count data dataLen
+  let seeds := sbuf + 8
+  let signers := sbuf + 56
+  storeU32 sbuf 0 tagAuth
+  storeU8 sbuf 4 (← AccountView.readDataU8 launch oBump)
+  storeU64 seeds 0 sbuf
+  storeU64 seeds 8 4
+  storeU64 seeds 16 (key launch)
+  storeU64 seeds 24 32
+  storeU64 seeds 32 (sbuf + 4)
+  storeU64 seeds 40 1
+  storeU64 signers 0 seeds
+  storeU64 signers 8 3
+  let rc ← sysInvokeSignedC buf infos count signers 1
+  SolanaM.require (rc == 0) rc
+where
+  writeMetas (metas infos accs flags i count fuel : UInt64) : SolanaM Unit := do
+    if h : fuel = 0 then return ()
+    if i >= count then return ()
+    let a ← loadU64 accs (i * 8)
+    let f ← loadU8 flags i
+    writeMeta (metas + i * 16) a (if f == 1 || f == 3 then 1 else 0) (if f >= 2 then 1 else 0)
+    writeAccountInfo (infos + i * 56) a
+    writeMetas metas infos accs flags (i + 1) count (fuel - 1)
+  termination_by fuel.toNat
+  decreasing_by
+    have h1 : (1 : UInt64).toNat = 1 := rfl
+    have hpos : 0 < fuel.toNat := by
+      have hne : fuel.toNat ≠ 0 := fun hz => h (UInt64.toNat_inj.mp (by rw [hz]; rfl))
+      omega
+    change (fuel - 1).toNat < fuel.toNat
+    rw [UInt64.toNat_sub_of_le, h1]
+    · omega
+    · exact UInt64.le_iff_toNat_le.mpr (by rw [h1]; omega)
+
+private def push (accs flags : Ptr) (i : UInt64) (a : AccountView) (f : UInt8) : SolanaM Unit := do
+  storeU64 accs (i * 8) a
+  storeU8 flags i f
+
 /-! ## 0 Announce
 Data `[0, authBump, _×6, start, end, soft, hard, sale, pool]` (u64s at 8..56). Accounts: creator (S,W),
 launch (S,W), authority, share mint, share vault, token mint, token vault (W), creator's token
-account (W), token program. -/
+account (W), token program, the index program (the share mint's hook), the share vault's Holder (W). -/
 private def announce (n : UInt64) (ix : Ptr) (len : UInt64) (programId : Ptr) : SolanaM Unit := do
-  SolanaM.require (n == 9) Err.notEnoughAccountKeys
+  SolanaM.require (n == 11) Err.notEnoughAccountKeys
   SolanaM.require (len == 56) Err.invalidInstructionData
   let creator ← acct 0
   let launch ← acct 1
@@ -285,6 +334,27 @@ private def announce (n : UInt64) (ix : Ptr) (len : UInt64) (programId : Ptr) : 
   let zero ← stackAlloc 32
   CPI.zeroWords zero 0 4
   SolanaM.require (!(← pubkeyEq (AccountView.dataPtr shareMint + 202) zero)) eParams
+  -- The share vault becomes an index escrow (index opcode 31, signed by the authority for its
+  -- empty vault): committed shares leave their earned fees with the contributor, so the vault
+  -- holds only what it earns itself and a late committer cannot take fees others carried in.
+  -- The call goes to the mint's own hook program with these three accounts and no token program;
+  -- the vaults are checked after it.
+  let hookProg := AccountView.dataPtr shareMint + 202
+  let index ← acct 9
+  let holder ← acct 10
+  requireKeyAt index hookProg
+  AccountView.writeDataU8 launch oBump bump
+  let accs ← stackAlloc 24
+  let flags ← stackAlloc 8
+  let data ← stackAlloc 8
+  storeU8 data 0 31
+  push accs flags 0 auth 2
+  push accs flags 1 shareVault 0
+  push accs flags 2 holder 1
+  invokeAuth index launch accs flags 3 data 1
+  let _ ← canonicalBump holder SZRLean.Program.tagHolder (key shareVault) hookProg
+  SolanaM.require ((← pubkeyEq (AccountView.ownerPtr holder) hookProg) &&
+    (← AccountView.dataLen holder) >= 72 && (← AccountView.readDataU8 holder 3) == 2) eVault
   checkVault shareVault shareMint (key auth)
   checkVault tokenVault tokenMint (key auth)
   let total ← checkedAdd64 sale pool
@@ -357,54 +427,6 @@ private def contribute (n : UInt64) (ix : Ptr) (len : UInt64) (programId : Ptr) 
   openSale wallet launch shareMint vault shareProg programId
   commit wallet launch (← acct 2) (← acct 3) shareMint vault shareProg (← acct 7) (← loadU64 ix 1)
     8 (n - 8) programId
-
-/-- One CPI signed by the launch authority: `count` accounts from `accs` (AccountView array) with
-`flags` bytes (bit 0 writable, bit 1 signer). -/
-@[noinline] private def invokeAuth (prog launch : AccountView) (accs flags count data dataLen : UInt64) :
-    SolanaM Unit := do
-  let buf ← stackAlloc 1984
-  let metas := buf + 40
-  let infos := buf + 40 + 24 * 16
-  let sbuf := buf + 40 + 24 * 16 + 24 * 56
-  writeMetas metas infos accs flags 0 count count
-  writeInstruction buf (key prog) metas count data dataLen
-  let seeds := sbuf + 8
-  let signers := sbuf + 56
-  storeU32 sbuf 0 tagAuth
-  storeU8 sbuf 4 (← AccountView.readDataU8 launch oBump)
-  storeU64 seeds 0 sbuf
-  storeU64 seeds 8 4
-  storeU64 seeds 16 (key launch)
-  storeU64 seeds 24 32
-  storeU64 seeds 32 (sbuf + 4)
-  storeU64 seeds 40 1
-  storeU64 signers 0 seeds
-  storeU64 signers 8 3
-  let rc ← sysInvokeSignedC buf infos count signers 1
-  SolanaM.require (rc == 0) rc
-where
-  writeMetas (metas infos accs flags i count fuel : UInt64) : SolanaM Unit := do
-    if h : fuel = 0 then return ()
-    if i >= count then return ()
-    let a ← loadU64 accs (i * 8)
-    let f ← loadU8 flags i
-    writeMeta (metas + i * 16) a (if f == 1 || f == 3 then 1 else 0) (if f >= 2 then 1 else 0)
-    writeAccountInfo (infos + i * 56) a
-    writeMetas metas infos accs flags (i + 1) count (fuel - 1)
-  termination_by fuel.toNat
-  decreasing_by
-    have h1 : (1 : UInt64).toNat = 1 := rfl
-    have hpos : 0 < fuel.toNat := by
-      have hne : fuel.toNat ≠ 0 := fun hz => h (UInt64.toNat_inj.mp (by rw [hz]; rfl))
-      omega
-    change (fuel - 1).toNat < fuel.toNat
-    rw [UInt64.toNat_sub_of_le, h1]
-    · omega
-    · exact UInt64.le_iff_toNat_le.mpr (by rw [h1]; omega)
-
-private def push (accs flags : Ptr) (i : UInt64) (a : AccountView) (f : UInt8) : SolanaM Unit := do
-  storeU64 accs (i * 8) a
-  storeU8 flags i f
 
 /-- Instruction accounts `from ..< from + count` into CPI slots `dst ..`, keeping each one's
 writability (never its signature). -/

@@ -98,8 +98,12 @@ def findMintHook (mint : AccountView) (programId : Ptr) (offset fuel : UInt64)
   else if extensionType == 0 then
     return (hasHook, usesThisHook, hasUnsupportedExtension)
   else
+    -- Allowlist: MintCloseAuthority, metadata and group pointers/data, ScaledUiAmount, Pausable.
+    -- Anything else (a Token-2022 extension added later, say) is unsupported until reviewed.
+    let known := extensionType == 3 || (extensionType >= 18 && extensionType <= 23) ||
+      extensionType == 25 || extensionType == 26
     findMintHook mint programId (offset + 4 + valueLength) (fuel - 1)
-      hasHook usesThisHook hasUnsupportedExtension
+      hasHook usesThisHook (hasUnsupportedExtension || !known)
 termination_by fuel.toNat
 decreasing_by
   all_goals
@@ -204,10 +208,11 @@ private def checkSeedMetaTail
 private def checkInnerPoolMetaEntries
     (validation pool : AccountView) (tokenIndex tokenCount innerIndex expectedInnerCount fuel : UInt64) :
     SolanaM Unit := do
-  if h : fuel = 0 then return ()
+  -- Before the fuel test: fuel is `tokenCount`, so it is spent exactly when the walk ends.
   if tokenIndex >= tokenCount then
     SolanaM.require (innerIndex == expectedInnerCount) errInvalid
     return ()
+  if h : fuel = 0 then return ()
   let poolKey := AccountView.dataPtr pool +
     (SZRLean.AccountLayout.Pool.innerPoolKeyOffset tokenIndex.toNat).toUInt64
   let nextInnerIndex ← if ← keyIsZero poolKey then pure innerIndex else do
@@ -572,11 +577,16 @@ private def processTransfer
   -- moves carry no fees, and the fees it earns are claimed through its Venue record.
   let venueOffset := SZRLean.AccountLayout.Holder.venueOffset.toUInt64
   let sourceIsVenue := (← AccountView.readDataU8 fromHolder venueOffset) == 1
-  let destinationIsVenue := (← AccountView.readDataU8 toHolder venueOffset) == 1
+  let destinationFlag ← AccountView.readDataU8 toHolder venueOffset
+  let destinationIsVenue := destinationFlag == 1
+  -- An escrow (flag 2, opcode 31) takes shares in without their earned fees: they stay the
+  -- sender's. What it sends out carries its own fees as usual.
+  let destinationIsEscrow := destinationFlag == 2
   let sourceIsGlobal ← pubkeyEq sourceOwner globalAuthority
   -- EVM share tokens reject ordinary transfers into the singleton. Internal pool moves use
   -- processInternal after temporary hook suppression and are accounted by the calling handler.
-  let custodial := sourceIsVenue || destinationIsVenue || sourceIsGlobal || destinationIsGlobal
+  let custodial := sourceIsVenue || destinationIsVenue || destinationIsEscrow || sourceIsGlobal ||
+    destinationIsGlobal
 
   let sourceAfter ← AccountView.readDataU64 source 64
   let destinationAfter ← AccountView.readDataU64 destination 64
