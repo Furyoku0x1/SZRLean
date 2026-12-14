@@ -317,7 +317,7 @@ private def checkExistingProgramAddress
 /-- Create the program account `[tag, keySeed, bump]`. An unfunded address takes one System
 `CreateAccount` CPI; a pre-funded one (CreateAccount would reject it) keeps the
 transfer + allocate + assign sequence. -/
-@[noinline] private def createProgramAccount
+@[noinline] def createProgramAccount
     (systemProgram payer account : AccountView) (topUp space : UInt64) (programId : Ptr)
     (tag : UInt32) (keySeed : Ptr) (bump : UInt8) : SolanaM Unit := do
   if topUp > 0 && (← AccountView.lamports account) == 0 then
@@ -544,7 +544,7 @@ decreasing_by
 /-- TransferChecked with Token-2022 transfer-hook accounts appended after the four standard
     accounts. `extraAccounts` is a stack array of `AccountView` pointers in the order required by
     the mint's ExtraAccountMetaList. The caller must supply the resolved accounts. -/
-private def transferCheckedWithExtras
+def transferCheckedWithExtras
     (tokenProgram source mint destination authority : AccountView)
     (amount : UInt64) (decimals : UInt8) (extraAccounts : Ptr) (extraCount : UInt64)
     (signersPtr : Ptr) : SolanaM Unit := do
@@ -571,7 +571,7 @@ private def transferCheckedWithExtras
   let rc ← sysInvokeSignedC buf infos accountCount signersPtr signersLen
   SolanaM.require (rc == 0) rc
 
-private def transferCheckedWithExtrasSigned
+def transferCheckedWithExtrasSigned
     (tokenProgram source mint destination authority : AccountView)
     (amount : UInt64) (decimals : UInt8) (extraAccounts : Ptr) (extraCount : UInt64)
     (tagU32 : UInt32) (keySeedPtr : Ptr) (bump : UInt8) : SolanaM Unit := do
