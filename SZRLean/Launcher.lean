@@ -13,7 +13,9 @@ pool (share = side A, token = side B, 1% fee), its liquidity is locked for good 
 NFT (fee rights) goes to the creator. Contributors then claim `sale × committed / raised` tokens.
 If the soft cap is missed, or nobody finalizes before `end + grace`, contributors take their
 shares back and the creator takes the tokens back. Zap (op 6) lets a buyer pay in USDC or wSOL:
-it buys the shares on a LeanAMM V2 share pool and commits them in the same instruction.
+it buys the shares on a LeanAMM V2 share pool and commits them in the same instruction. For any
+other exchange (Jupiter, say) the client puts the swap between Mark (op 7) and Commit gained
+(op 8), which commits the shares the wallet gained since the mark.
 
 Finalize refuses an AMM share vault that is not a registered index venue (its index fees would
 be stranded). Registration needs the Global manager's signature, so the finalize transaction
@@ -26,7 +28,8 @@ Launch record (256 bytes, a program-owned keypair account that signs announce):
   8 creator, 40 share mint, 72 token mint, 104 share vault, 136 token vault, 168 AMM pool (once finalized),
   200 start, 208 end, 216 soft cap, 224 hard cap, 232 sale tokens, 240 pool tokens, 248 raised.
 Authority PDA `["auth", launch]` owns both vaults. Receipt PDA `["rcpt", sha256(launch ‖ wallet)]`
-holds the wallet's committed shares (u64 at 0).
+(56 bytes): committed shares u64 at 0, the marked share balance u64 at 8, armed flag at 16, the
+marked share account at 24.
 
 ponytail: the share escrow earns index fees as an ordinary holder during the sale and nothing
 here claims them (its owner is the authority PDA); add an authority-signed opcode-6 claim if the
@@ -42,7 +45,7 @@ namespace SZRLean.Launcher
 def tagAuth : UInt32 := 0x68747561 -- "auth"
 def tagReceipt : UInt32 := 0x74706372 -- "rcpt"
 def launchSize : UInt64 := 256
-def receiptSize : UInt64 := 8
+def receiptSize : UInt64 := 56
 -- ponytail: mainnet rent (3480 lamports/byte-year × 2 years); read the Rent sysvar if it changes.
 def receiptRent : UInt64 := (128 + receiptSize) * 6960
 def grace : UInt64 := 172_800 -- 48 h to finalize after the close
@@ -163,6 +166,9 @@ private def openReceipt (system wallet launch receipt : AccountView) (programId 
       (if funded >= receiptRent then 0 else receiptRent - funded) receiptSize programId
       tagReceipt digest bump
     AccountView.writeDataU64 receipt 0 0
+    AccountView.writeDataU64 receipt 8 0
+    AccountView.writeDataU64 receipt 16 0
+    CPI.zeroWords (AccountView.dataPtr receipt) 24 4
   else
     SolanaM.require (← pubkeyEq (AccountView.ownerPtr receipt) programId) Err.illegalOwner
     SolanaM.require ((← AccountView.dataLen receipt) == receiptSize) Err.invalidAccountData
@@ -439,6 +445,55 @@ private def requireAmm (amm : AccountView) : SolanaM Unit := do
   push accs flags 3 nftHeld 0
   invokeAuth amm launch accs flags 4 data 49
 
+/-! ## 7 Mark
+Data `[7]`. Accounts: contribute's first 8. Records the wallet's share balance in its receipt
+(created if needed) and arms it for Commit gained. -/
+private def mark (n : UInt64) (len : UInt64) (programId : Ptr) : SolanaM Unit := do
+  SolanaM.require (n == 8) Err.notEnoughAccountKeys
+  SolanaM.require (len == 1) Err.invalidInstructionData
+  let wallet ← acct 0
+  let launch ← acct 1
+  let receipt ← acct 2
+  let source ← acct 3
+  let shareMint ← acct 4
+  openSale wallet launch shareMint (← acct 5) (← acct 6) programId
+  -- The wallet's own account of the share: what it gains is what the swap delivered.
+  SolanaM.require (← pubkeyEq (AccountView.ownerPtr source) (AccountView.ownerPtr shareMint)) eVault
+  SolanaM.require ((← AccountView.dataLen source) >= 165 &&
+    (← pubkeyEq (AccountView.dataPtr source) (key shareMint)) &&
+    (← pubkeyEq (AccountView.dataPtr source + 32) (key wallet))) eVault
+  openReceipt (← acct 7) wallet launch receipt programId
+  AccountView.writeDataU64 receipt 8 (← AccountView.readDataU64 source 64)
+  AccountView.writeDataU64 receipt 16 1
+  pubkeyCopy (AccountView.dataPtr receipt + 24) (key source)
+
+/-! ## 8 Commit gained
+Data `[8]`. Accounts: as Contribute (contribute's 8, then the share hook's accounts). Commits the
+shares the wallet's account gained since Mark, up to what the hard cap still takes; the rest
+stays in the wallet. The mark is spent. -/
+private def commitGained (n : UInt64) (len : UInt64) (programId : Ptr) : SolanaM Unit := do
+  SolanaM.require (n >= 8) Err.notEnoughAccountKeys
+  SolanaM.require (len == 1) Err.invalidInstructionData
+  let wallet ← acct 0
+  let launch ← acct 1
+  let receipt ← acct 2
+  let source ← acct 3
+  let shareMint ← acct 4
+  let vault ← acct 5
+  let shareProg ← acct 6
+  openSale wallet launch shareMint vault shareProg programId
+  checkReceipt wallet launch receipt programId
+  SolanaM.require ((← AccountView.dataLen receipt) == receiptSize &&
+    (← AccountView.readDataU64 receipt 16) == 1) eNothing
+  requireKeyAt source (AccountView.dataPtr receipt + 24)
+  AccountView.writeDataU64 receipt 16 0
+  let gained ← checkedSub64 (← AccountView.readDataU64 source 64)
+    (← AccountView.readDataU64 receipt 8) eNothing
+  let room ← checkedSub64 (← AccountView.readDataU64 launch oHard)
+    (← AccountView.readDataU64 launch oRaised)
+  commit wallet launch receipt source shareMint vault shareProg (← acct 7)
+    (if gained < room then gained else room) 8 (n - 8) programId
+
 /-! ## 6 Zap
 Data `[6, direction, amountIn u64, minShares u64, swapHooks u8, commitHooks u8]` (20 bytes).
 Accounts: contribute's first 8, then LeanAMM V2, AMM pool (W), AMM authority, input mint, AMM input
@@ -671,6 +726,8 @@ def entrypoint (input : Ptr) : SolanaM Unit := do
   else if op == 4 then refund n ix.len programId
   else if op == 5 then reclaim n ix.len programId
   else if op == 6 then zap n ix.ptr ix.len programId
+  else if op == 7 then mark n ix.len programId
+  else if op == 8 then commitGained n ix.len programId
   else SolanaM.fail Err.invalidInstructionData
 
 end SZRLean.Launcher
