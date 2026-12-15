@@ -10,7 +10,7 @@ namespace SZRLean.U256
 
 open LeanSVM
 
-private def mulHigh64 (left right : UInt64) : UInt64 := Id.run do
+def mulHigh64 (left right : UInt64) : UInt64 := Id.run do
   let mask : UInt64 := 0xFFFFFFFF
   let leftLow := left &&& mask
   let leftHigh := left >>> 32
@@ -442,15 +442,9 @@ def divModU256Into (numerator denominator quotient remainder : Ptr) : SolanaM Un
 private def isNegative (value : Ptr) : SolanaM Bool := do
   return (← rawLoadU64 (value + 24)) >= 0x8000000000000000
 
-private def copyFour (source destination : Ptr) : SolanaM Unit := do
-  rawStoreU64 destination (← rawLoadU64 source)
-  rawStoreU64 (destination + 8) (← rawLoadU64 (source + 8))
-  rawStoreU64 (destination + 16) (← rawLoadU64 (source + 16))
-  rawStoreU64 (destination + 24) (← rawLoadU64 (source + 24))
-
 /-- Copy a four-limb value into distinct caller-owned memory. -/
 def copyU256 (source destination : Ptr) : SolanaM Unit :=
-  copyFour source destination
+  pubkeyCopy destination source
 
 private def negateInto (value out : Ptr) : SolanaM Unit := do
   let low := (← rawLoadU64 value) ^^^ 0xFFFFFFFFFFFFFFFF
@@ -485,13 +479,13 @@ def signedDivTruncInto (numerator denominator out : Ptr) : SolanaM Unit := do
   let absDenominator ← stackAlloc 32
   let remainder ← stackAlloc 40
   if numeratorNegative then negateInto numerator absNumerator
-  else copyFour numerator absNumerator
+  else pubkeyCopy absNumerator numerator
   if denominatorNegative then negateInto denominator absDenominator
-  else copyFour denominator absDenominator
+  else pubkeyCopy absDenominator denominator
   divModU256Into absNumerator absDenominator out remainder
   if numeratorNegative != denominatorNegative then
     let magnitude ← stackAlloc 32
-    copyFour out magnitude
+    pubkeyCopy magnitude out
     negateInto magnitude out
 
 private def multiplyFullColumns
@@ -653,7 +647,7 @@ def mulCheckedInto (left right out : Ptr) : SolanaM Unit := do
   SolanaM.require ((← rawLoadU64 (full + 32)) == 0 &&
     (← rawLoadU64 (full + 40)) == 0 && (← rawLoadU64 (full + 48)) == 0 &&
     (← rawLoadU64 (full + 56)) == 0) Err.arithmeticOverflow
-  copyFour full out
+  pubkeyCopy out full
 
 private def limbOrSign (value : Ptr) (index : UInt64) (negative : Bool) : SolanaM UInt64 := do
   if index < 4 then return ← rawLoadU64 (value + index * 8)

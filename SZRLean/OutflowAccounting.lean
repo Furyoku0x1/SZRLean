@@ -1,42 +1,18 @@
 import LeanSVM
 import SZRLean.AccountLayout
+import SZRLean.U256
 
 open LeanSVM
 
 namespace SZRLean.OutflowAccounting
 
-private def mulHigh64 (left right : UInt64) : UInt64 := Id.run do
-  let mask : UInt64 := 0xFFFFFFFF
-  let leftLow := left &&& mask
-  let leftHigh := left >>> 32
-  let rightLow := right &&& mask
-  let rightHigh := right >>> 32
-  let p0 := leftLow * rightLow
-  let p1 := leftLow * rightHigh
-  let p2 := leftHigh * rightLow
-  let p3 := leftHigh * rightHigh
-  let mid := (p0 >>> 32) + (p1 &&& mask) + (p2 &&& mask)
-  return p3 + (p1 >>> 32) + (p2 >>> 32) + (mid >>> 32)
-
-private def mulLow64 (left right : UInt64) : UInt64 := Id.run do
-  let mask : UInt64 := 0xFFFFFFFF
-  let leftLow := left &&& mask
-  let leftHigh := left >>> 32
-  let rightLow := right &&& mask
-  let rightHigh := right >>> 32
-  let p0 := leftLow * rightLow
-  let p1 := leftLow * rightHigh
-  let p2 := leftHigh * rightLow
-  let mid := (p0 >>> 32) + (p1 &&& mask) + (p2 &&& mask)
-  return (p0 &&& mask) ||| (mid <<< 32)
-
 private def product3Into (left right factor : UInt64) (out : Ptr) : SolanaM Unit := do
-  let productLow := mulLow64 left right
-  let productHigh := mulHigh64 left right
-  let limb0 := mulLow64 productLow factor
-  let lowHigh := mulHigh64 productLow factor
-  let highLow := mulLow64 productHigh factor
-  let highHigh := mulHigh64 productHigh factor
+  let productLow := left * right
+  let productHigh := SZRLean.U256.mulHigh64 left right
+  let limb0 := productLow * factor
+  let lowHigh := SZRLean.U256.mulHigh64 productLow factor
+  let highLow := productHigh * factor
+  let highHigh := SZRLean.U256.mulHigh64 productHigh factor
   let limb1 := lowHigh + highLow
   let carry : UInt64 := if limb1 < lowHigh then 1 else 0
   let limb2 ← checkedAdd64 highHigh carry

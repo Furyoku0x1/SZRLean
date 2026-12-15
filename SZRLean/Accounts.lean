@@ -58,7 +58,7 @@ def build (first : AccountView) (n : UInt64) : SolanaM Unit := do
   fill first 0 n n
 
 /-- Account `i`'s full record (the original's for a duplicate). -/
-@[inline] def acct (i : UInt64) : SolanaM AccountView := do
+@[noinline] def acct (i : UInt64) : SolanaM AccountView := do
   SolanaM.require (i < (← rawLoadU64 tableBase)) Err.notEnoughAccountKeys
   rawLoadU64 (tableBase + 8 + i * 8)
 
